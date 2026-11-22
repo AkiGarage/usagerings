@@ -55,7 +55,7 @@ final class RecoveryCountdownTests: XCTestCase {
         weekly.resetAt = date(2026, 11, 5, 2, 0)
         let pace = WeeklyPace(label: "週の枠", limit: weekly, now: now)
         XCTAssertEqual(pace.resetStatusText, "あと16時間8分で回復（11/5 02:00 JST）")
-        XCTAssertFalse(pace.footerText.contains("今の期間"))
+        XCTAssertFalse(pace.footerText(.used).contains("今の期間"))
     }
 
     func testCountdownCountsClockMinutesToTheShownTime() {

@@ -112,7 +112,11 @@ struct WeeklyPace: Equatable {
         let c = RingResetFormat.tokyoCalendar.dateComponents([.month, .day, .hour, .minute], from: date)
         return String(format: "%d/%d %02d:%02d", c.month ?? 0, c.day ?? 0, c.hour ?? 0, c.minute ?? 0)
     }
-    var footerText: String { todayText.map { "\(resetStatusText) ・ \($0)" } ?? resetStatusText }
+    /// Same composition as the visible captions, in the displayed basis: VoiceOver reads this
+    /// footer, so its 今日の目安 wording must match the shown text (残り/使用), never a fixed one.
+    func footerText(_ basis: UsageBasis) -> String {
+        todayText(basis).map { "\(resetStatusText) ・ \($0)" } ?? resetStatusText
+    }
 
     /// Every weekly window of a list.
     static func all(_ windows: [UsageLimit], now: Date, label: (UsageLimit) -> String) -> [WeeklyPace] {
@@ -186,7 +190,7 @@ struct WeeklyPaceBar: View {
             .help(WeeklyPace.helpText)
         }
         .accessibilityElement(children: .ignore)
-        .accessibilityLabel("\(pace.label) \(pace.valueText(basis))、\(pace.paceText(basis))、\(pace.footerText)")
+        .accessibilityLabel("\(pace.label) \(pace.valueText(basis))、\(pace.paceText(basis))、\(pace.footerText(basis))")
     }
 
     private var bar: some View {

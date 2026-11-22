@@ -65,9 +65,20 @@ final class WeeklyPaceTests: XCTestCase {
         XCTAssertEqual(p.todayRange!.lowerBound, 200.0 / 7, accuracy: 0.01)
         XCTAssertEqual(p.todayRange!.upperBound, 300.0 / 7, accuracy: 0.01)
         XCTAssertEqual(p.todayText, "今日の目安：使用43%まで（あと 2%）")
-        XCTAssertTrue(p.footerText.hasSuffix("今日の目安：使用43%まで（あと 2%）"))
+        XCTAssertTrue(p.footerText(.used).hasSuffix("今日の目安：使用43%まで（あと 2%）"))
         XCTAssertTrue(p.resetStatusText.hasPrefix("あと"), p.resetStatusText)
         XCTAssertFalse(p.todayOver)
+    }
+
+    func testTodayFooterFollowsDisplayBasis() {
+        // The hover card reads the footer over VoiceOver: it must state 今日の目安 in the
+        // displayed basis (残り/使用). A fixed basis read 使用57%まで while the screen showed
+        // 残り43%まで (t3 qa-after-today-a11y).
+        let p = WeeklyPace(label: "週", limit: weekly(left: 59, resetIn: 5 * 86_400), now: now)
+        XCTAssertEqual(p.todayText(.left), "今日の目安：残り57%まで（あと 2%）")
+        XCTAssertTrue(p.footerText(.left).hasSuffix("今日の目安：残り57%まで（あと 2%）"))
+        XCTAssertTrue(p.footerText(.used).hasSuffix("今日の目安：使用43%まで（あと 2%）"))
+        XCTAssertEqual(p.footerText(.left), "\(p.resetStatusText) ・ \(p.todayText(.left)!)")
     }
 
     func testGeminiAppWindowsAreLabelledByWindow() {
@@ -103,7 +114,7 @@ final class WeeklyPaceTests: XCTestCase {
         let p = WeeklyPace(label: "週", limit: weekly(left: 40, resetIn: nil), now: now)
         XCTAssertNil(p.todayIndex)
         XCTAssertNil(p.todayRange)
-        XCTAssertEqual(p.footerText, "リセット 不明")
+        XCTAssertEqual(p.footerText(.used), "リセット 不明")
     }
 
     @MainActor
