@@ -222,7 +222,7 @@ struct RingDetailCardModel: Equatable {
 
     static func make(bar: CollapsedUsageBar, now: Date, sourceTimeZone: TimeZone = .current) -> RingDetailCardModel? {
         func windowLabel(_ window: UsageLimit) -> String {
-            if let account = window.accountIndex, bar.id.hasPrefix("antigravity-\(account)-") {
+            if bar.provider == .antigravity || bar.id.hasPrefix("antigravity-") {
                 switch ServiceRowModel.kind(window.title) {
                 case .five: return "5時間枠"
                 case .week: return "週の枠"

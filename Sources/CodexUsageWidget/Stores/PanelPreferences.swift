@@ -135,7 +135,12 @@ final class PanelPreferences: ObservableObject {
         claudeAutoSwitch = defaults.object(forKey: Self.claudeAutoSwitchKey) as? Bool ?? true
         providerVisibility = (defaults.dictionary(forKey: Self.providerVisibilityKey) as? [String: Bool] ?? [:])
             .filter { ProviderID(rawValue: $0.key) != nil }
-        hiddenAntigravityGroups = Set(defaults.stringArray(forKey: Self.hiddenAntigravityGroupsKey) ?? [])
+        let storedHiddenAntigravityGroups = Set(defaults.stringArray(forKey: Self.hiddenAntigravityGroupsKey) ?? [])
+        let validHiddenAntigravityGroups = storedHiddenAntigravityGroups.intersection(ServiceRowModel.antigravityGroupNames)
+        hiddenAntigravityGroups = validHiddenAntigravityGroups
+        if validHiddenAntigravityGroups != storedHiddenAntigravityGroups {
+            defaults.set(Array(validHiddenAntigravityGroups).sorted(), forKey: Self.hiddenAntigravityGroupsKey)
+        }
         if let data = defaults.data(forKey: Self.accountPreferencesKey) {
             do {
                 accountPreferences = try JSONDecoder().decode(AccountPreferences.self, from: data)

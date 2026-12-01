@@ -167,7 +167,7 @@ final class PanelSnapshotTests: XCTestCase {
             ProviderSection(provider: .codex, windows: [window("Session", 78)], stats: [], failureText: nil),
             ProviderSection(provider: .claude, windows: [window("Account A · 5h", 25, account: 0),
                 window("Account B · Weekly", 10, account: 1)], stats: [], failureText: nil),
-            ProviderSection(provider: .antigravity, windows: [window("Gemini 4 Argon · 5h", 86),
+            ProviderSection(provider: .antigravity, windows: [window("Gemini Models · 5h", 86),
                 window("Gemini Models · Weekly", 76), window("Claude and GPT models · Weekly", 66)],
                 stats: [], failureText: nil),
             ProviderSection(provider: .zai, windows: [window("5h", 88)], stats: [], failureText: nil),

@@ -42,13 +42,13 @@ final class ProviderLockTests: XCTestCase {
     func testGeminiApp() { assertLocked(.gemini, title: "Gemini · 5h") }
     func testGeminiAppWeekly() { assertLocked(.gemini, title: "Gemini · Weekly") }
 
-    func testAntigravityArgonLocksOnlyItsOwnRing() {
-        let argon = window("Gemini 4 Argon · 5h", left: 0, resetIn: 7200)
-        let flash = window("Gemini Models · 5h", left: 80, resetIn: 7200)
-        let all = bars(.antigravity, [argon, flash])
-        let argonBar = all.first { $0.title.localizedCaseInsensitiveContains("argon") }
-        XCTAssertEqual(argonBar?.block?.resetAt, argon.resetAt)
-        XCTAssertTrue(argonBar?.isBlocked == false || argonBar?.block != nil)
+    func testAntigravityGroupLocksOnlyItsOwnRing() {
+        let claudeGPT = window("Claude and GPT models · 5h", left: 0, resetIn: 7200)
+        let gemini = window("Gemini Models · 5h", left: 80, resetIn: 7200)
+        let all = bars(.antigravity, [claudeGPT, gemini])
+        let claudeGPTBar = all.first { $0.title == "Claude and GPT models" }
+        XCTAssertEqual(claudeGPTBar?.block?.resetAt, claudeGPT.resetAt)
+        XCTAssertTrue(claudeGPTBar?.isBlocked == false || claudeGPTBar?.block != nil)
         XCTAssertNil(all.first { $0.title == "Gemini Models" }?.block)
     }
 

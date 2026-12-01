@@ -178,15 +178,14 @@ struct CollapsedUsageBar: Identifiable {
         func antigravityBars(_ windows: [UsageLimit], account: Int? = nil, accountID: AccountID? = nil,
                             failureText: String? = nil) -> [Self] {
             let groups = Dictionary(grouping: windows) { ServiceRowModel.antigravityGroupName($0.title) }
-            // Keep every returned group, including new groups, with Argon ahead of the main pools.
+            // Keep every returned group, including new groups, with the main pools ordered stably.
             let names = Set(groups.keys).union(ServiceRowModel.antigravityGroupNames)
                 .filter { !hiddenAntigravityGroups.contains($0) }
                 .sorted { lhs, rhs in
                 func rank(_ name: String) -> Int {
-                    if name.localizedCaseInsensitiveContains("argon") { return 0 }
-                    if name == "Gemini Models" { return 1 }
-                    if name == "Claude and GPT models" { return 2 }
-                    return 3
+                    if name == "Gemini Models" { return 0 }
+                    if name == "Claude and GPT models" { return 1 }
+                    return 2
                 }
                 return rank(lhs) == rank(rhs) ? lhs < rhs : rank(lhs) < rank(rhs)
             }

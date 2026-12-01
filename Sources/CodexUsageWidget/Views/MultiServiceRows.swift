@@ -79,7 +79,7 @@ struct ServiceRowModel: Identifiable {
 
     enum Kind { case five, week, other }
     /// Real titles include "5h", "Session", "Weekly", and Antigravity's
-    /// "Five Hour Limit Remaining" / "Weekly Limit Remaining" / "Gemini 4 Argon Weekly Limit".
+    /// "Five Hour Limit Remaining" / "Weekly Limit Remaining".
     static func kind(_ title: String) -> Kind {
         let last = (title.components(separatedBy: " · ").last?.trimmingCharacters(in: .whitespaces) ?? title).lowercased()
         if last == "5h" || last == "session" || last.hasSuffix(" 5h") || last.contains("five hour")
@@ -274,14 +274,13 @@ struct ServiceRowModel: Identifiable {
     }
 
     static func antigravityName(_ name: String) -> String {
-        if name.localizedCaseInsensitiveContains("argon") { return "Argon" }
         if name.caseInsensitiveCompare("Gemini Models") == .orderedSame { return "Gemini" }
         if name.caseInsensitiveCompare("Claude and GPT models") == .orderedSame { return "Claude/GPT" }
         if name.localizedCaseInsensitiveContains("claude") && name.localizedCaseInsensitiveContains("gpt") { return "Claude/GPT" }
         return name
     }
 
-    static let antigravityGroupNames = ["Gemini 4 Argon", "Gemini Models", "Claude and GPT models"]
+    static let antigravityGroupNames = ["Gemini Models", "Claude and GPT models"]
 
     /// Shared by panel rows and rings so aliases resolve to the same account/group.
     static func antigravityGroupName(_ title: String) -> String {

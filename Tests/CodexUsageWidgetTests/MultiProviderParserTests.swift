@@ -116,6 +116,53 @@ final class MultiProviderParserTests: XCTestCase {
         XCTAssertEqual(section.windows[0].resetText, "Resets later")
     }
 
+    func testAntigravityEpochZeroResetsAtIsSanitizedAndStaysRetainable() throws {
+        let json = """
+        [{
+            "provider": "antigravity",
+            "usage": {
+                "primary": {"usedPercent": 3, "windowMinutes": 10080, "resetsAt": "2026-10-19T12:00:00Z"},
+                "extraRateWindows": [
+                    {"title": "Gemini 5-hour", "window": {"usedPercent": 10, "windowMinutes": 300, "resetsAt": "2026-10-16T16:00:00Z"}},
+                    {"title": "Gemini weekly", "window": {"usedPercent": 3, "windowMinutes": 10080, "resetsAt": "2026-10-19T12:00:00Z"}},
+                    {"title": "Claude/GPT 5-hour", "window": {"usedPercent": 0, "windowMinutes": 300, "resetsAt": "1970-01-01T00:00:00Z", "resetDescription": "Resets 1/1 09:00"}},
+                    {"title": "Claude/GPT weekly", "window": {"usedPercent": 0, "windowMinutes": 10080, "resetsAt": "1970-01-01T09:00:00Z"}}
+                ]
+            }
+        }]
+        """
+        let section = try parse(json, provider: .antigravity, now: fixedNow, timeZone: utc)
+        XCTAssertEqual(section.windows.count, 4)
+
+        let gemini5h = try XCTUnwrap(section.windows.first { $0.title == "Gemini 5-hour" })
+        XCTAssertNotNil(gemini5h.resetAt)
+
+        for title in ["Claude/GPT 5-hour", "Claude/GPT weekly"] {
+            var unused = try XCTUnwrap(section.windows.first { $0.title == title })
+            XCTAssertNil(unused.resetAt, title)
+            XCTAssertEqual(unused.resetText, "Reset pending", title)
+            XCTAssertFalse(unused.resetText.contains("1/1"), title)
+            XCTAssertNil(RingResetFormat.date(fromResetText: unused.resetText, now: fixedNow, sourceTimeZone: utc), title)
+            unused.observedAt = fixedNow
+            XCTAssertTrue(unused.isRetainable(at: fixedNow.addingTimeInterval(60)), title)
+        }
+
+        let pastSection = try parse(
+            #"[{"provider":"claude","usage":{"primary":{"usedPercent":10,"windowMinutes":300,"resetsAt":"2026-10-15T12:00:00Z"}}}]"#,
+            provider: .claude,
+            now: fixedNow,
+            timeZone: utc
+        )
+        XCTAssertNotNil(pastSection.windows[0].resetAt)
+
+        let rows = ServiceRowModel.rows(for: section)
+        XCTAssertEqual(rows.map(\.name), ["Gemini", "Claude/GPT"])
+        let snapshot = MultiUsageSnapshot(sections: [section], codexSnapshot: nil, updatedAt: fixedNow)
+        let bars = CollapsedUsageBar.bars(for: snapshot).filter { $0.provider == .antigravity }
+        XCTAssertEqual(bars.map(\.id), ["antigravity-Gemini Models", "antigravity-Claude and GPT models"])
+        XCTAssertTrue(bars.allSatisfy { $0.limit != nil })
+    }
+
     private func parse(
         _ json: String,
         provider: ProviderID,

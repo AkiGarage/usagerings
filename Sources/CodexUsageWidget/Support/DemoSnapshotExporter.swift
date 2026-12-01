@@ -101,7 +101,6 @@ enum DemoSnapshotExporter {
             ("hover-kimi.png", "kimi"),
             ("hover-deepseek.png", "deepseek"),
             ("hover-opendesign.png", "opendesign"),
-            ("hover-antigravity-argon.png", "antigravity-Gemini 4 Argon"),
             ("hover-antigravity-gemini-models.png", "antigravity-Gemini Models"),
             ("hover-antigravity-claude-gpt.png", "antigravity-Claude and GPT models")
         ]
@@ -152,7 +151,7 @@ enum DemoSnapshotExporter {
                                                appearance: .dark)))
         }
         for bar in CollapsedUsageBar.bars(for: snapshot, blockedPreview: nil, splitAntigravityAccounts: true)
-            where bar.id == "antigravity-0-Gemini 4 Argon" || bar.id == "antigravity-1-Gemini 4 Argon" {
+            where bar.id == "antigravity-0-Gemini Models" || bar.id == "antigravity-1-Gemini Models" {
             guard let model = RingDetailCardModel.make(bar: bar, now: now) else {
                 throw DemoLaunchError.unableToRender(bar.id)
             }

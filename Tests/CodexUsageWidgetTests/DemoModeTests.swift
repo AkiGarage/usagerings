@@ -61,7 +61,7 @@ final class DemoModeTests: XCTestCase {
         XCTAssertEqual(tickets.filter { !$0.available }.count, 1)
 
         let bars = CollapsedUsageBar.bars(for: snapshot, blockedPreview: nil)
-        XCTAssertEqual(bars.count, 16)
+        XCTAssertEqual(bars.count, 15)
         let accountA = try XCTUnwrap(bars.first { $0.id == "claude-0" })
         XCTAssertTrue(accountA.isWarning)
         let accountB = try XCTUnwrap(bars.first { $0.id == "claude-1" })
@@ -74,7 +74,8 @@ final class DemoModeTests: XCTestCase {
         let accountBDetail = try XCTUnwrap(RingDetailCardModel.make(
             bar: accountB, now: now, sourceTimeZone: RingResetFormat.tokyo))
         XCTAssertEqual(accountBDetail.rows.map(\.label), ["5時間枠", "週の枠"])
-        XCTAssertEqual(bars.filter { $0.id.hasPrefix("antigravity-") }.count, 3)
+        XCTAssertEqual(bars.filter { $0.id.hasPrefix("antigravity-") }.map(\.id),
+                       ["antigravity-Gemini Models", "antigravity-Claude and GPT models"])
         let critical = try XCTUnwrap(bars.first { $0.id == "antigravity-Gemini Models" })
         XCTAssertEqual(critical.limit?.tone, .critical)
         let antigravityCards = bars.filter { $0.id.hasPrefix("antigravity-") }

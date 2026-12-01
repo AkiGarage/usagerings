@@ -2,7 +2,7 @@ import XCTest
 @testable import CodexUsageWidget
 
 final class CodexBarAccountScopeTests: XCTestCase {
-    static let antigravityCLIPayload = #"[{"provider":"antigravity","rateWindowLabels":{"secondary":"Claude and GPT","primary":"Gemini Models"},"usage":{"secondary":{"resetsAt":"2026-11-09T19:36:51Z","usedPercent":0,"windowMinutes":300},"tertiary":null,"updatedAt":"2026-11-09T14:36:52Z","identity":{"providerID":"antigravity"},"extraRateWindows":[{"id":"antigravity-quota-summary-gemini-5h","title":"Gemini 5-hour","window":{"windowMinutes":300,"resetsAt":"2026-11-09T19:36:51Z","usedPercent":0}},{"id":"antigravity-quota-summary-gemini-weekly","title":"Gemini weekly","window":{"windowMinutes":10080,"resetsAt":"2026-11-14T01:23:28Z","usedPercent":2.587026357650757}},{"id":"antigravity-quota-summary-3p-5h","title":"Claude/GPT 5-hour","window":{"windowMinutes":300,"resetsAt":"2026-11-09T19:36:51Z","usedPercent":0}},{"id":"antigravity-quota-summary-3p-weekly","title":"Claude/GPT weekly","window":{"windowMinutes":10080,"resetsAt":"2026-11-16T14:36:51Z","usedPercent":0}},{"id":"antigravity-quota-summary-gemini-argon-wtu-weekly","title":"Gemini 4 Argon weekly","window":{"windowMinutes":10080,"resetsAt":"2026-11-16T04:54:07Z","usedPercent":1.164335012435913}}],"primary":{"resetsAt":"2026-11-14T01:23:28Z","usedPercent":2.587026357650757,"windowMinutes":10080}},"source":"cli"}]"#
+    static let antigravityCLIPayload = #"[{"provider":"antigravity","rateWindowLabels":{"secondary":"Claude and GPT","primary":"Gemini Models"},"usage":{"secondary":{"resetsAt":"2026-11-09T19:36:51Z","usedPercent":0,"windowMinutes":300},"tertiary":null,"updatedAt":"2026-11-09T14:36:52Z","identity":{"providerID":"antigravity"},"extraRateWindows":[{"id":"antigravity-quota-summary-gemini-5h","title":"Gemini 5-hour","window":{"windowMinutes":300,"resetsAt":"2026-11-09T19:36:51Z","usedPercent":0}},{"id":"antigravity-quota-summary-gemini-weekly","title":"Gemini weekly","window":{"windowMinutes":10080,"resetsAt":"2026-11-14T01:23:28Z","usedPercent":2.587026357650757}},{"id":"antigravity-quota-summary-3p-5h","title":"Claude/GPT 5-hour","window":{"windowMinutes":300,"resetsAt":"2026-11-09T19:36:51Z","usedPercent":0}},{"id":"antigravity-quota-summary-3p-weekly","title":"Claude/GPT weekly","window":{"windowMinutes":10080,"resetsAt":"2026-11-16T14:36:51Z","usedPercent":0}}],"primary":{"resetsAt":"2026-11-14T01:23:28Z","usedPercent":2.587026357650757,"windowMinutes":10080}},"source":"cli"}]"#
 
     static let localLoginRejection = #"[{"provider":"antigravity","source":"cli","error":{"kind":"provider","message":"Antigravity CLI uses its local login and cannot select saved Google accounts. Use --source auto or --source oauth with account selection.","code":1}}]"#
 
@@ -33,14 +33,16 @@ final class CodexBarAccountScopeTests: XCTestCase {
         let snapshot = await service.fetchAll(now: Date(timeIntervalSince1970: 1_794_236_212))
         let section = try XCTUnwrap(snapshot.sections.first { $0.provider == .antigravity })
         XCTAssertNil(section.failureText)
-        XCTAssertGreaterThanOrEqual(section.windows.count, 5)
+        XCTAssertEqual(section.windows.count, 4)
         let rows = ServiceRowModel.rows(for: section)
-        XCTAssertEqual(Set(rows.map(\.name)), ["Argon", "Gemini", "Claude/GPT"])
+        XCTAssertEqual(rows.map(\.name), ["Gemini", "Claude/GPT"])
         let rings = CollapsedUsageBar.bars(for: snapshot, accountPreferences: AccountPreferences()).filter { $0.provider == .antigravity }
-        XCTAssertEqual(rings.count, 3)
+        XCTAssertEqual(rings.count, 2)
+        XCTAssertEqual(rings.map(\.id), ["antigravity-Gemini Models", "antigravity-Claude and GPT models"])
         XCTAssertTrue(rings.allSatisfy { $0.limit != nil })
         for row in rows {
             XCTAssertNil(row.failureText, row.name)
+            XCTAssertNotNil(row.five, row.name)
             XCTAssertNotNil(row.week, row.name)
         }
     }
