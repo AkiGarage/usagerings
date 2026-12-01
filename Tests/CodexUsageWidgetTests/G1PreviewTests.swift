@@ -34,8 +34,7 @@ final class G1PreviewTests: XCTestCase {
                             stats: [ProviderStat(title: "gro***@x*** · Monthly", valueText: "No monthly cap")], failureText: nil),
             ProviderSection(provider: .zai, windows: [window("5h", 88, "Resets 17:20"), window("Monthly", 52, "Resets 11/01")],
                             stats: [], failureText: nil),
-            ProviderSection(provider: .antigravity, windows: [window("Gemini 4 Argon · Gemini 4 Argon Weekly Limit", 77, "Resets 10/24 12:20"),
-                                                              window("Gemini Models · Weekly Limit Remaining", 92, "Resets 10/24 13:26"),
+            ProviderSection(provider: .antigravity, windows: [window("Gemini Models · Weekly Limit Remaining", 92, "Resets 10/24 13:26"),
                                                               window("Gemini Models · Five Hour Limit Remaining", 75, "Resets 15:42"),
                                                               window("Claude and GPT models · Weekly Limit Remaining", 50, "Resets 21:57"),
                                                               window("Claude and GPT models · Five Hour Limit Remaining", 100, "Resets 18:43")],
@@ -45,33 +44,33 @@ final class G1PreviewTests: XCTestCase {
 
     func testRealAntigravityTitles() {
         let section = ProviderSection(provider: .antigravity, windows: [
-            window("Gemini 4 Argon · Gemini 4 Argon Weekly Limit", 77, "Resets 10/24 12:20"),
             window("Gemini Models · Weekly Limit Remaining", 92, "Resets 10/24 13:26"),
             window("Gemini Models · Five Hour Limit Remaining", 75, "Resets 15:42"),
             window("Claude and GPT models · Weekly Limit Remaining", 50, "Resets 21:57"),
             window("Claude and GPT models · Five Hour Limit Remaining", 100, "Resets 18:43")
         ], stats: [], failureText: nil)
         let rows = ServiceRowModel.rows(for: section)
-        XCTAssertEqual(rows.map(\.name), ["Argon", "Gemini", "Claude/GPT"])
-        XCTAssertNil(rows[0].five); XCTAssertEqual(rows[0].week?.percentInt, 77)
-        XCTAssertEqual(rows[1].five?.percentInt, 75); XCTAssertEqual(rows[1].week?.percentInt, 92)
-        XCTAssertEqual(rows[2].five?.percentInt, 100); XCTAssertEqual(rows[2].week?.percentInt, 50)
+        XCTAssertEqual(rows.map(\.name), ["Gemini", "Claude/GPT"])
+        XCTAssertEqual(rows[0].five?.percentInt, 75); XCTAssertEqual(rows[0].week?.percentInt, 92)
+        XCTAssertEqual(rows[1].five?.percentInt, 100); XCTAssertEqual(rows[1].week?.percentInt, 50)
         let snap = MultiUsageSnapshot(sections: [section], codexSnapshot: nil, updatedAt: Date())
         let bars = CollapsedUsageBar.bars(for: snap)
+        XCTAssertEqual(bars.filter { $0.provider == .antigravity }.map(\.id),
+                       ["antigravity-Gemini Models", "antigravity-Claude and GPT models"])
         let gemini = bars.first { $0.id == "antigravity-Gemini Models" }!
         XCTAssertEqual(MultiCollapsedUsageView.g1(for: gemini, rows: ServiceRowModel.rows(for: snap)).inner?.percentInt, 92)
     }
 
     func testRowGrouping() {
         let rows = ServiceRowModel.rows(for: fixture)
-        XCTAssertEqual(rows.map(\.name), ["Codex", "Claude A", "Claude B", "Grok", "GLM", "Argon", "Gemini", "Claude/GPT"])
+        XCTAssertEqual(rows.map(\.name), ["Codex", "Claude A", "Claude B", "Grok", "GLM", "Gemini", "Claude/GPT"])
         XCTAssertEqual(rows[0].ticketLine(withTimes: true), "リセットチケット ×3 · 期限 10/23 05:56 · 10/30 04:10 · 11/07 08:36")
         XCTAssertEqual(rows[0].ticketLine(withTimes: false), "リセットチケット ×3 · 期限 10/23 · 10/30 · 11/07")
         XCTAssertNil(rows[3].inner)                 // Grok: weekly only
         XCTAssertEqual(rows[3].primary?.percentInt, 75)
         XCTAssertEqual(rows[4].extras.count, 1)     // GLM monthly bar
-        XCTAssertEqual(rows[6].week?.percentInt, 92) // Antigravity weekly paired with 5h
-        XCTAssertEqual(rows[7].week?.percentInt, 50)
+        XCTAssertEqual(rows[5].week?.percentInt, 92) // Antigravity weekly paired with 5h
+        XCTAssertEqual(rows[6].week?.percentInt, 50)
         XCTAssertEqual(rows[0].tickets.count, 3)
         XCTAssertEqual(rows[0].ticketExpiries.count, 3)
         XCTAssertTrue(rows[0].ticketExpiries == rows[0].ticketExpiries.sorted())
@@ -80,7 +79,7 @@ final class G1PreviewTests: XCTestCase {
         XCTAssertEqual(TicketList.relative(base.addingTimeInterval(5 * 3600 + 10), now: base), "あと5時間")
         XCTAssertTrue(rows.allSatisfy { $0.account == nil })
         let named = ServiceRowModel.rows(for: fixture, showAccounts: true)
-        XCTAssertEqual(named.map(\.account), ["sam***@e***", "ali***@e***", "bob***@s***", "gro***@x***", nil, nil, nil, nil])
+        XCTAssertEqual(named.map(\.account), ["sam***@e***", "ali***@e***", "bob***@s***", "gro***@x***", nil, nil, nil])
         XCTAssertEqual(named[3].notes, ["Monthly: No monthly cap"])
     }
 

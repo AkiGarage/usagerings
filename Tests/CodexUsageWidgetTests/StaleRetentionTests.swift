@@ -47,8 +47,8 @@ final class StaleRetentionTests: XCTestCase {
     }
 
     func testAntigravityMixedAccountsDoNotHideStaleReadingInGroupedView() {
-        let fresh = UsageLimit(title: "Gemini 4 Argon · 5h", leftPercent: 80, resetText: "reset")
-        var old = UsageLimit(title: "Gemini 4 Argon · 5h", leftPercent: 42, resetText: "reset")
+        let fresh = UsageLimit(title: "Gemini Models · 5h", leftPercent: 80, resetText: "reset")
+        var old = UsageLimit(title: "Gemini Models · 5h", leftPercent: 42, resetText: "reset")
         old.accountIndex = 1
         let section = ProviderSection(provider: .antigravity, windows: [fresh, old], stats: [], failureText: "Some accounts unavailable",
                                       accounts: [ProviderAccount(index: 0, id: idA), ProviderAccount(index: 1, failureText: "network error", id: idB, isStale: true, failureReason: .transport)])
@@ -64,8 +64,8 @@ final class StaleRetentionTests: XCTestCase {
     }
 
     func testSharedFailureMarksEveryAntigravityAccountAndGroup() {
-        var windows = [UsageLimit(title: "Gemini 4 Argon · 5h", leftPercent: 80, resetText: "reset"),
-                       UsageLimit(title: "Gemini 3.8 Flash · 5h", leftPercent: 50, resetText: "reset")]
+        var windows = [UsageLimit(title: "Gemini Models · 5h", leftPercent: 80, resetText: "reset"),
+                       UsageLimit(title: "Claude and GPT models · 5h", leftPercent: 50, resetText: "reset")]
         var second = windows[0]; second.accountIndex = 1; windows.append(second)
         let section = ProviderSection(provider: .antigravity, windows: windows, stats: [], failureText: "transport error",
                                       accounts: [ProviderAccount(index: 0, id: idA), ProviderAccount(index: 1, id: idB)], isStale: true, failureReason: .transport)

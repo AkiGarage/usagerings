@@ -7,9 +7,9 @@ final class MenuBarSnapshotTests: XCTestCase {
     func testOrderedGroupsUseLowestWindowAndKeepAccountsSeparate() {
         let bars = CollapsedUsageBar.bars(for: fixture())
         XCTAssertEqual(bars.map(\.title), ["Codex", "Claude A 5h", "Claude B 5h", "Grok", "GLM 5h",
-                                           "Gemini 4 Argon", "Gemini Models", "Claude and GPT models"])
-        XCTAssertEqual(bars.compactMap { $0.limit?.leftPercent }, [78, 90, 95, 75, 88, 86, 76, 66])
-        XCTAssertEqual(Set(bars.map(\.id)).count, 8)
+                                           "Gemini Models", "Claude and GPT models"])
+        XCTAssertEqual(bars.compactMap { $0.limit?.leftPercent }, [78, 90, 95, 75, 88, 76, 66])
+        XCTAssertEqual(Set(bars.map(\.id)).count, 7)
         XCTAssertEqual(Set(bars.map { String(describing: $0.providerColor) }).count, 6)
     }
 
@@ -36,7 +36,7 @@ final class MenuBarSnapshotTests: XCTestCase {
             XCTAssertEqual(bar.fillColor == bar.providerColor, percent >= 35)
         }
         let empty = CollapsedUsageBar.bars(for: .placeholder)
-        XCTAssertEqual(empty.count, 13)
+        XCTAssertEqual(empty.count, 12)
         XCTAssertTrue(empty.allSatisfy { $0.limit == nil && !$0.isWarning })
         XCTAssertEqual(CollapsedUsageBar.detailText(for: try XCTUnwrap(empty.last)), "No data")
     }
@@ -47,7 +47,7 @@ final class MenuBarSnapshotTests: XCTestCase {
         var sections = snapshot.sections
         sections[0].windows.append(UsageLimit(title: "Additional group · Daily", leftPercent: 40, resetText: ""))
         snapshot = MultiUsageSnapshot(sections: sections, codexSnapshot: nil, updatedAt: snapshot.updatedAt)
-        XCTAssertEqual(CollapsedUsageBar.bars(for: snapshot).count, 9)
+        XCTAssertEqual(CollapsedUsageBar.bars(for: snapshot).count, 8)
         let base = MultiCollapsedUsageView.size(for: fixture(), menuBarHeight: 37)
         let layout = MultiCollapsedUsageView.layout(barZoom: 1, menuBarThickness: 37)
         XCTAssertEqual(MultiCollapsedUsageView.size(for: snapshot, menuBarHeight: 37).width,
@@ -126,7 +126,7 @@ final class MenuBarSnapshotTests: XCTestCase {
         return MultiUsageSnapshot(sections: [
             ProviderSection(provider: .antigravity, windows: [
                 window("Claude and GPT models · Weekly", 66), window("Gemini Models · Daily", 96),
-                window("Gemini 4 Argon · 5h", 86), window("Gemini Models · Weekly", 76),
+                window("Gemini Models · Weekly", 76),
                 window("Claude and GPT models · Daily", 98)
             ], stats: [], failureText: nil),
             ProviderSection(provider: .grok, windows: [window("Weekly", 75)], stats: [], failureText: nil),

@@ -21,15 +21,16 @@ final class VerticalTabFitTests: XCTestCase {
         return (preferences, defaults, suite)
     }
 
-    // (a) The reported regression: 13 rings at zoom 2.5 on a 905pt screen.
+    // (a) The reported regression: 15 rings at zoom 2.5 on a 905pt screen.
     @MainActor
     func testVerticalTabFitsAThirteenInchScreenWithoutChangingTheSavedZoom() throws {
         let (preferences, defaults, suite) = try makePreferences(barZoom: 2.5)
         defer { defaults.removePersistentDomain(forName: suite) }
+        let snapshot = UsageRingsDemoFixture.snapshot()
         let maxLength = try XCTUnwrap(TabPositioning.maxVerticalTabLength(visibleHeight: visible.height))
         XCTAssertEqual(maxLength, visible.height - TabPositioning.edgePadding * 2)
 
-        let size = MultiCollapsedUsageView.size(for: .placeholder, barZoom: preferences.barZoom,
+        let size = MultiCollapsedUsageView.size(for: snapshot, barZoom: preferences.barZoom,
                                                 menuBarHeight: 37, orientation: .vertical,
                                                 maxVerticalLength: maxLength)
         XCTAssertLessThanOrEqual(size.height, maxLength)
@@ -45,7 +46,7 @@ final class VerticalTabFitTests: XCTestCase {
         XCTAssertLessThanOrEqual(frame.maxX, visible.maxX - TabPositioning.edgePadding)
 
         // The render shrank, the preference did not.
-        let rendered = MultiCollapsedUsageView(snapshot: .placeholder, barZoom: preferences.barZoom,
+        let rendered = MultiCollapsedUsageView(snapshot: snapshot, barZoom: preferences.barZoom,
                                               menuBarHeight: 37, orientation: .vertical,
                                               maxVerticalLength: maxLength).renderedBarZoom
         XCTAssertLessThan(rendered, 2.5)
@@ -108,7 +109,7 @@ final class VerticalTabFitTests: XCTestCase {
         let (preferences, defaults, suite) = try makePreferences(barZoom: 2.5)
         defer { defaults.removePersistentDomain(forName: suite) }
         preferences.orientation = .vertical
-        let store = MultiUsageStore(snapshotURLs: [])
+        let store = MultiUsageStore(demoSnapshot: UsageRingsDemoFixture.snapshot())
         let presentation = EdgeTabPresentationState()
         presentation.menuBarHeight = 37
         let host = NSHostingView(rootView: MultiEdgeTabView(store: store, presentation: presentation,
@@ -137,12 +138,12 @@ final class VerticalTabFitTests: XCTestCase {
             XCTAssertEqual(defaults.double(forKey: PanelPreferences.barZoomKey), 2.5)
             XCTAssertFalse(window.isVisible)
         }
-        XCTAssertEqual(MultiCollapsedUsageView.renderedBarZoom(2.5, barCount: 13,
+        XCTAssertEqual(MultiCollapsedUsageView.renderedBarZoom(2.5, barCount: 15,
             menuBarHeight: 37, orientation: .vertical, maxVerticalLength: 1084), 2.5)
     }
 
     func testFittedRingHitTargetsMatchEveryDrawnRing() throws {
-        let snapshot = MultiUsageSnapshot.placeholder
+        let snapshot = UsageRingsDemoFixture.snapshot()
         let count = CollapsedUsageBar.bars(for: snapshot).count
         let zoom = MultiCollapsedUsageView.renderedBarZoom(2.5, barCount: count, menuBarHeight: 37,
                                                           orientation: .vertical, maxVerticalLength: 889)

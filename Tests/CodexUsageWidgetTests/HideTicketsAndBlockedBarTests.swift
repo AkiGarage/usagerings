@@ -82,7 +82,7 @@ final class HideTicketsAndBlockedBarTests: XCTestCase {
         let r = "Resets \(f.string(from: reset))"
         let snap = MultiUsageSnapshot(sections: [
             ProviderSection(provider: .codex, windows: [UsageLimit(title: "5h", leftPercent: 0, resetText: r)], stats: [], failureText: nil),
-            ProviderSection(provider: .antigravity, windows: [UsageLimit(title: "Gemini 4 Argon · 5h", leftPercent: 0, resetText: r)], stats: [], failureText: nil),
+            ProviderSection(provider: .antigravity, windows: [UsageLimit(title: "Gemini Models · 5h", leftPercent: 0, resetText: r)], stats: [], failureText: nil),
             ProviderSection(provider: .zai, windows: [UsageLimit(title: "5h", leftPercent: 0, resetText: r)], stats: [], failureText: nil),
             ProviderSection(provider: .claude, windows: [UsageLimit(title: "5h", leftPercent: 0, resetText: r)], stats: [], failureText: nil),
         ], codexSnapshot: nil, updatedAt: Date())

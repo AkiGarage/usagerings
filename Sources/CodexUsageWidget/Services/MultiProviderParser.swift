@@ -162,9 +162,10 @@ enum MultiProviderParser {
             } else {
                 title = windowTitle(windowMinutes: raw.windowMinutes, fallback: nil)
             }
+            let resetsAt = sanitizedResetDate(raw.resetsAt)
             var limit = UsageLimit(title: title, leftPercent: min(max(100 - usedPercent, 0), 100),
-                                   resetText: resetText(for: raw, now: now))
-            limit.resetAt = raw.resetsAt
+                                   resetText: resetText(for: raw, resetsAt: resetsAt, now: now))
+            limit.resetAt = resetsAt
             limits.append(limit)
         }
 
@@ -187,11 +188,16 @@ enum MultiProviderParser {
         )
     }
 
-    private static func resetText(for raw: RawWindow, now: Date) -> String {
-        if let resetsAt = raw.resetsAt {
+    private static func sanitizedResetDate(_ date: Date?) -> Date? {
+        guard let date, date.timeIntervalSince1970 > 86_400 else { return nil }
+        return date
+    }
+
+    private static func resetText(for raw: RawWindow, resetsAt: Date?, now: Date) -> String {
+        if let resetsAt {
             return UsageDurationFormat.resetText(for: resetsAt, now: now)
         }
-        if let resetDescription = raw.resetDescription {
+        if raw.resetsAt == nil, let resetDescription = raw.resetDescription {
             return resetDescription
         }
         return "Reset pending"

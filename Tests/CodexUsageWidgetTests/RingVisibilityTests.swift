@@ -16,25 +16,46 @@ final class RingVisibilityTests: XCTestCase {
         let (suiteName, defaults) = makeDefaults()
         defer { defaults.removePersistentDomain(forName: suiteName) }
 
+        XCTAssertEqual(ServiceRowModel.antigravityGroupNames, ["Gemini Models", "Claude and GPT models"])
         let preferences = PanelPreferences(defaults: defaults)
         for group in ServiceRowModel.antigravityGroupNames {
             XCTAssertTrue(preferences.isAntigravityGroupVisible(group))
         }
         XCTAssertTrue(preferences.hiddenAntigravityGroups.isEmpty)
 
-        preferences.setAntigravityGroupVisible(false, for: "Gemini 4 Argon")
-        XCTAssertFalse(preferences.isAntigravityGroupVisible("Gemini 4 Argon"))
-        XCTAssertTrue(preferences.isAntigravityGroupVisible("Gemini Models"))
+        preferences.setAntigravityGroupVisible(false, for: "Gemini Models")
+        XCTAssertFalse(preferences.isAntigravityGroupVisible("Gemini Models"))
         XCTAssertTrue(preferences.isAntigravityGroupVisible("Claude and GPT models"))
         XCTAssertEqual(defaults.stringArray(forKey: PanelPreferences.hiddenAntigravityGroupsKey),
-                       ["Gemini 4 Argon"])
+                       ["Gemini Models"])
 
         let reloaded = PanelPreferences(defaults: defaults)
-        XCTAssertFalse(reloaded.isAntigravityGroupVisible("Gemini 4 Argon"))
-        XCTAssertTrue(reloaded.isAntigravityGroupVisible("Gemini Models"))
+        XCTAssertFalse(reloaded.isAntigravityGroupVisible("Gemini Models"))
+        XCTAssertTrue(reloaded.isAntigravityGroupVisible("Claude and GPT models"))
 
-        reloaded.setAntigravityGroupVisible(true, for: "Gemini 4 Argon")
-        XCTAssertTrue(reloaded.isAntigravityGroupVisible("Gemini 4 Argon"))
+        reloaded.setAntigravityGroupVisible(true, for: "Gemini Models")
+        XCTAssertTrue(reloaded.isAntigravityGroupVisible("Gemini Models"))
+        XCTAssertEqual(defaults.stringArray(forKey: PanelPreferences.hiddenAntigravityGroupsKey), [])
+    }
+
+    @MainActor
+    func testObsoleteHiddenAntigravityGroupsArePrunedOnLoad() {
+        let (suiteName, defaults) = makeDefaults()
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        defaults.set(["Gemini 4 Argon", "Gemini Models"], forKey: PanelPreferences.hiddenAntigravityGroupsKey)
+        let mixed = PanelPreferences(defaults: defaults)
+        XCTAssertEqual(mixed.hiddenAntigravityGroups, ["Gemini Models"])
+        XCTAssertEqual(defaults.stringArray(forKey: PanelPreferences.hiddenAntigravityGroupsKey),
+                       ["Gemini Models"])
+
+        mixed.setAntigravityGroupVisible(false, for: "Claude and GPT models")
+        XCTAssertEqual(defaults.stringArray(forKey: PanelPreferences.hiddenAntigravityGroupsKey),
+                       ["Claude and GPT models", "Gemini Models"])
+
+        defaults.set(["Gemini 4 Argon"], forKey: PanelPreferences.hiddenAntigravityGroupsKey)
+        let obsoleteOnly = PanelPreferences(defaults: defaults)
+        XCTAssertTrue(obsoleteOnly.hiddenAntigravityGroups.isEmpty)
         XCTAssertEqual(defaults.stringArray(forKey: PanelPreferences.hiddenAntigravityGroupsKey), [])
     }
 
@@ -88,22 +109,22 @@ final class RingVisibilityTests: XCTestCase {
         let snapshot = UsageRingsDemoFixture.snapshot()
         let baseline = CollapsedUsageBar.bars(for: snapshot)
         let baselineAntigravity = baseline.filter { $0.provider == .antigravity }
-        XCTAssertFalse(baselineAntigravity.isEmpty)
+        XCTAssertEqual(baselineAntigravity.count, 2)
 
-        let hidden: Set<String> = ["Gemini 4 Argon"]
+        let hidden: Set<String> = ["Gemini Models"]
         let filtered = CollapsedUsageBar.bars(for: snapshot, hiddenAntigravityGroups: hidden)
         let filteredAntigravity = filtered.filter { $0.provider == .antigravity }
 
         XCTAssertLessThan(filteredAntigravity.count, baselineAntigravity.count)
-        XCTAssertFalse(filteredAntigravity.contains { $0.id.hasSuffix("Gemini 4 Argon") })
-        XCTAssertTrue(filteredAntigravity.contains { $0.id.hasSuffix("Gemini Models") })
+        XCTAssertFalse(filteredAntigravity.contains { $0.id.hasSuffix("Gemini Models") })
         XCTAssertTrue(filteredAntigravity.contains { $0.id.hasSuffix("Claude and GPT models") })
 
         let splitFiltered = CollapsedUsageBar.bars(for: snapshot,
                                                    splitAntigravityAccounts: true,
                                                    hiddenAntigravityGroups: hidden)
         let splitAntigravity = splitFiltered.filter { $0.provider == .antigravity }
-        XCTAssertFalse(splitAntigravity.contains { $0.id.hasSuffix("Gemini 4 Argon") })
+        XCTAssertFalse(splitAntigravity.contains { $0.id.hasSuffix("Gemini Models") })
+        XCTAssertTrue(splitAntigravity.contains { $0.id.hasSuffix("Claude and GPT models") })
 
         let allHidden = CollapsedUsageBar.bars(for: snapshot,
                                                hiddenAntigravityGroups: Set(ServiceRowModel.antigravityGroupNames))
@@ -207,16 +228,16 @@ final class RingVisibilityTests: XCTestCase {
         _ = codexTarget.perform(codexAction, with: codexItem)
         XCTAssertEqual(preferences.isProviderVisible(.codex), !initialCodexVisible)
 
-        let argonItem = try XCTUnwrap(groupItems.first { ($0.representedObject as? String) == "Gemini 4 Argon" })
-        XCTAssertEqual(argonItem.state, .on)
-        let argonTarget = try XCTUnwrap(argonItem.target as AnyObject?)
-        let argonAction = try XCTUnwrap(argonItem.action)
-        _ = argonTarget.perform(argonAction, with: argonItem)
-        XCTAssertFalse(preferences.isAntigravityGroupVisible("Gemini 4 Argon"))
+        let geminiItem = try XCTUnwrap(groupItems.first { ($0.representedObject as? String) == "Gemini Models" })
+        XCTAssertEqual(geminiItem.state, .on)
+        let geminiTarget = try XCTUnwrap(geminiItem.target as AnyObject?)
+        let geminiAction = try XCTUnwrap(geminiItem.action)
+        _ = geminiTarget.perform(geminiAction, with: geminiItem)
+        XCTAssertFalse(preferences.isAntigravityGroupVisible("Gemini Models"))
 
         let rebuiltSubmenu = try XCTUnwrap(delegate.makeTabMenu().items.first { $0.title == "表示するリング" }?.submenu)
-        let rebuiltArgonItem = try XCTUnwrap(rebuiltSubmenu.items.first { ($0.representedObject as? String) == "Gemini 4 Argon" })
-        XCTAssertEqual(rebuiltArgonItem.state, .off)
+        let rebuiltGeminiItem = try XCTUnwrap(rebuiltSubmenu.items.first { ($0.representedObject as? String) == "Gemini Models" })
+        XCTAssertEqual(rebuiltGeminiItem.state, .off)
 
         let showAllTarget = try XCTUnwrap(showAllItem.target as AnyObject?)
         let showAllAction = try XCTUnwrap(showAllItem.action)

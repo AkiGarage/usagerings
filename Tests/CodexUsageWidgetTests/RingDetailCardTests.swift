@@ -35,8 +35,38 @@ final class RingDetailCardTests: XCTestCase {
         XCTAssertEqual(RingCardLabel.label(for: "ali***@e*** · OAuth apps weekly"), "OAuth apps 枠")
         XCTAssertEqual(RingCardLabel.label(for: "Monthly"), "月の枠")
         XCTAssertEqual(RingCardLabel.label(for: "grok1***@x*** · Monthly"), "月の枠")
-        XCTAssertEqual(RingCardLabel.label(for: "Gemini 4 Argon · weekly"), "Gemini 4 Argon 枠")
+        XCTAssertEqual(RingCardLabel.label(for: "Gemini Models · weekly"), "Gemini Models 枠")
         XCTAssertEqual(RingCardLabel.label(for: "Five Hour Limit Remaining"), "5時間枠")
+    }
+
+    func testUnsplitAntigravityCardsUseFiveHourAndWeeklyLabels() throws {
+        let now = noonJST
+        var gemini5h = UsageLimit(title: "Gemini 5-hour", leftPercent: 90, resetText: "Resets 10/21 16:00 (4h)")
+        gemini5h.resetAt = now.addingTimeInterval(4 * 3600)
+        var geminiWeekly = UsageLimit(title: "Gemini weekly", leftPercent: 97, resetText: "Resets 10/24 12:00 (3d)")
+        geminiWeekly.resetAt = now.addingTimeInterval(72 * 3600)
+        let claudeGPT5h = UsageLimit(title: "Claude/GPT 5-hour", leftPercent: 100, resetText: "Reset pending")
+        let claudeGPTWeekly = UsageLimit(title: "Claude/GPT weekly", leftPercent: 100, resetText: "Reset pending")
+
+        let snapshot = MultiUsageSnapshot(sections: [
+            ProviderSection(provider: .antigravity,
+                            windows: [gemini5h, geminiWeekly, claudeGPT5h, claudeGPTWeekly],
+                            stats: [], failureText: nil)
+        ], codexSnapshot: nil, updatedAt: now)
+        let bars = CollapsedUsageBar.bars(for: snapshot).filter { $0.provider == .antigravity }
+        XCTAssertEqual(bars.map(\.id), ["antigravity-Gemini Models", "antigravity-Claude and GPT models"])
+
+        let geminiBar = try XCTUnwrap(bars.first { $0.id == "antigravity-Gemini Models" })
+        let geminiModel = try XCTUnwrap(RingDetailCardModel.make(bar: geminiBar, now: now, sourceTimeZone: jst))
+        XCTAssertEqual(geminiModel.rows.map(\.label), ["5時間枠", "週の枠"])
+        XCTAssertEqual(geminiModel.paces.map(\.label), ["5時間枠", "週の枠"])
+        XCTAssertEqual(geminiModel.resetLabel, "5時間枠")
+
+        let claudeGPTBar = try XCTUnwrap(bars.first { $0.id == "antigravity-Claude and GPT models" })
+        let claudeGPTModel = try XCTUnwrap(RingDetailCardModel.make(bar: claudeGPTBar, now: now, sourceTimeZone: jst))
+        XCTAssertEqual(claudeGPTModel.rows.map(\.label), ["5時間枠", "週の枠"])
+        XCTAssertEqual(claudeGPTModel.paces.map(\.label), ["5時間枠", "週の枠"])
+        XCTAssertNil(claudeGPTModel.resetText)
     }
 
     // MARK: - RingResetFormat
