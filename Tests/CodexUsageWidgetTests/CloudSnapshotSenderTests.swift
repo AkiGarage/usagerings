@@ -443,4 +443,144 @@ extension CloudSnapshotSenderTests {
         let parsed = try CodexUsageTextParser.parseJSON(codex, now: now)
         XCTAssertEqual(parsed.session?.observedAt, Date(timeIntervalSince1970: 1_700_000_000))
     }
+
+    func testGeminiReadingIsSyncedWhileAntigravityRemainsExcluded() async throws {
+        let defaults = UserDefaults(suiteName: "CloudSenderTests-\(UUID())")!
+        let mock = MockTransport()
+        let now = Date(timeIntervalSince1970: 1_700_000_000)
+        var gemini5h = UsageLimit(title: "Gemini · 5h", leftPercent: 64, resetText: "")
+        gemini5h.observedAt = now.addingTimeInterval(-120)
+        var geminiWeekly = UsageLimit(title: "Gemini · Weekly", leftPercent: 81, resetText: "")
+        geminiWeekly.observedAt = now.addingTimeInterval(-120)
+        var antigravity = UsageLimit(title: "5h", leftPercent: 10, resetText: "")
+        antigravity.observedAt = now
+        let sections = [
+            ProviderSection(provider: .gemini, windows: [gemini5h, geminiWeekly], stats: [], failureText: nil),
+            ProviderSection(provider: .antigravity, windows: [antigravity], stats: [], failureText: nil)
+        ]
+        let sender = CloudSnapshotSender(defaults: defaults, transport: mock, enabled: true)
+        sender.offer(MultiUsageSnapshot(sections: sections, codexSnapshot: nil, updatedAt: now), now: now)
+        await sender.waitForPending()
+        let sent = try XCTUnwrap(mock.sent.first)
+        XCTAssertEqual(sent.observedAt, gemini5h.observedAt)
+        XCTAssertEqual(sent.readings.count, 2)
+        XCTAssertEqual(Set(sent.readings.map(\.provider)), ["gemini"])
+        XCTAssertEqual(Set(sent.readings.map(\.window)), ["session", "weekly"])
+        XCTAssertEqual(Set(sent.readings.map(\.accountID)).count, 1)
+    }
+
+    func testStaleGeminiSectionDoesNotPoisonOldestObservedAt() async throws {
+        let defaults = UserDefaults(suiteName: "CloudSenderTests-\(UUID())")!
+        let mock = MockTransport()
+        let start = Date(timeIntervalSince1970: 1_700_000_000)
+        var codex = UsageLimit(title: "5h", leftPercent: 80, resetText: "")
+        codex.observedAt = start
+        var staleGeminiLimit = UsageLimit(title: "Gemini · 5h", leftPercent: 50, resetText: "")
+        staleGeminiLimit.observedAt = start.addingTimeInterval(-7200)
+        var staleGemini = ProviderSection(provider: .gemini, windows: [staleGeminiLimit], stats: [], failureText: "cached")
+        staleGemini.isStale = true
+        let sender = CloudSnapshotSender(defaults: defaults, transport: mock, enabled: true)
+        sender.offer(MultiUsageSnapshot(sections: [
+            ProviderSection(provider: .codex, windows: [codex], stats: [], failureText: nil),
+            staleGemini
+        ], codexSnapshot: nil, updatedAt: start), now: start)
+        await sender.waitForPending()
+        let first = try XCTUnwrap(mock.sent.first)
+        XCTAssertEqual(first.observedAt, start)
+        XCTAssertEqual(first.readings.map(\.provider), ["codex"])
+
+        let t1 = start.addingTimeInterval(60)
+        var freshGemini = UsageLimit(title: "Gemini · 5h", leftPercent: 70, resetText: "")
+        freshGemini.observedAt = t1
+        codex.observedAt = t1
+        sender.offer(MultiUsageSnapshot(sections: [
+            ProviderSection(provider: .codex, windows: [codex], stats: [], failureText: nil),
+            ProviderSection(provider: .gemini, windows: [freshGemini], stats: [], failureText: nil)
+        ], codexSnapshot: nil, updatedAt: t1), now: t1)
+        await sender.waitForPending()
+        XCTAssertEqual(mock.sent.count, 2)
+
+        let t2 = t1.addingTimeInterval(700)
+        codex.observedAt = t2
+        var laterStaleGemini = ProviderSection(provider: .gemini, windows: [freshGemini], stats: [], failureText: "cached")
+        laterStaleGemini.isStale = true
+        sender.offer(MultiUsageSnapshot(sections: [
+            ProviderSection(provider: .codex, windows: [codex], stats: [], failureText: nil),
+            laterStaleGemini
+        ], codexSnapshot: nil, updatedAt: t2), now: t2)
+        await sender.waitForPending()
+        let third = try XCTUnwrap(mock.sent.last)
+        XCTAssertEqual(mock.sent.count, 3)
+        XCTAssertEqual(third.observedAt, t2)
+        XCTAssertEqual(third.readings.first(where: { $0.provider == "gemini" })?.availability, "unavailable")
+        XCTAssertNil(third.readings.first(where: { $0.provider == "gemini" })?.remainingPercent)
+    }
+
+    func testHiddenFrozenGeminiPastStaleAfterDoesNotPoisonFreshProviders() async throws {
+        let defaults = UserDefaults(suiteName: "CloudSenderTests-\(UUID())")!
+        let mock = MockTransport()
+        let start = Date(timeIntervalSince1970: 1_700_000_000)
+        var codex = UsageLimit(title: "5h", leftPercent: 80, resetText: "")
+        codex.observedAt = start
+        var gemini = UsageLimit(title: "Gemini · 5h", leftPercent: 60, resetText: "")
+        gemini.observedAt = start
+        let sender = CloudSnapshotSender(defaults: defaults, transport: mock, enabled: true)
+        sender.offer(MultiUsageSnapshot(sections: [
+            ProviderSection(provider: .codex, windows: [codex], stats: [], failureText: nil),
+            ProviderSection(provider: .gemini, windows: [gemini], stats: [], failureText: nil)
+        ], codexSnapshot: nil, updatedAt: start), now: start)
+        await sender.waitForPending()
+        XCTAssertEqual(mock.sent.count, 1)
+
+        let later = start.addingTimeInterval(700)
+        codex.observedAt = later
+        sender.offer(MultiUsageSnapshot(sections: [
+            ProviderSection(provider: .codex, windows: [codex], stats: [], failureText: nil),
+            ProviderSection(provider: .gemini, windows: [gemini], stats: [], failureText: nil)
+        ], codexSnapshot: nil, updatedAt: later), now: later)
+        await sender.waitForPending()
+        let second = try XCTUnwrap(mock.sent.last)
+        XCTAssertEqual(mock.sent.count, 2)
+        XCTAssertEqual(second.observedAt, later)
+        XCTAssertEqual(second.readings.first(where: { $0.provider == "codex" })?.availability, "available")
+        XCTAssertEqual(second.readings.first(where: { $0.provider == "gemini" })?.availability, "unavailable")
+        XCTAssertNil(second.readings.first(where: { $0.provider == "gemini" })?.remainingPercent)
+    }
+
+    func testGoldenMultiProviderJSONMatchesPhoneContract() throws {
+        let snapshot = CloudSnapshot(
+            sourceDeviceID: UUID(uuidString: "11111111-2222-4333-8444-555555555555")!,
+            revision: 42,
+            observedAt: Date(timeIntervalSince1970: 1_700_000_000),
+            publishedAt: Date(timeIntervalSince1970: 1_700_000_001),
+            readings: [
+                CloudReading(provider: "claude", accountID: UUID(uuidString: "22222222-2222-4222-8222-222222222222")!,
+                             window: "weekly", remainingPercent: 75, resetAt: Date(timeIntervalSince1970: 1_700_086_400), availability: "available"),
+                CloudReading(provider: "codex", accountID: UUID(uuidString: "11111111-1111-4111-8111-111111111111")!,
+                             window: "session", remainingPercent: 42.5, resetAt: nil, availability: "available"),
+                CloudReading(provider: "gemini", accountID: UUID(uuidString: "44444444-4444-4444-8444-444444444444")!,
+                             window: "daily", remainingPercent: nil, resetAt: nil, availability: "unavailable"),
+                CloudReading(provider: "grok", accountID: UUID(uuidString: "33333333-3333-4333-8333-333333333333")!,
+                             window: "monthly", remainingPercent: 18, resetAt: Date(timeIntervalSince1970: 1_700_172_800), availability: "available")
+            ]
+        )
+        let record = try CloudKitSnapshotTransport.record(snapshot)
+        let payload = try XCTUnwrap(record["payload"] as? Data)
+        let golden = #"{"observedAt":"2023-11-14T22:13:20Z","publishedAt":"2023-11-14T22:13:21Z","readings":[{"accountID":"22222222-2222-4222-8222-222222222222","availability":"available","provider":"claude","remainingPercent":75,"resetAt":"2023-11-15T22:13:20Z","window":"weekly"},{"accountID":"11111111-1111-4111-8111-111111111111","availability":"available","provider":"codex","remainingPercent":42.5,"window":"session"},{"accountID":"44444444-4444-4444-8444-444444444444","availability":"unavailable","provider":"gemini","window":"daily"},{"accountID":"33333333-3333-4333-8333-333333333333","availability":"available","provider":"grok","remainingPercent":18,"resetAt":"2023-11-16T22:13:20Z","window":"monthly"}],"revision":42,"schemaVersion":1,"sourceDeviceID":"11111111-2222-4333-8444-555555555555"}"#
+        XCTAssertEqual(payload, Data(golden.utf8))
+    }
+
+    func testCloudKitEntitlementsTemplateMatchesTransportContract() throws {
+        let root = URL(fileURLWithPath: #filePath)
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+        let url = root.appendingPathComponent("Support/UsageRings-CloudKit.entitlements")
+        let data = try Data(contentsOf: url)
+        let plist = try XCTUnwrap(PropertyListSerialization.propertyList(from: data, format: nil) as? [String: Any])
+        let containers = try XCTUnwrap(plist["com.apple.developer.icloud-container-identifiers"] as? [String])
+        let services = try XCTUnwrap(plist["com.apple.developer.icloud-services"] as? [String])
+        XCTAssertTrue(containers.contains(CloudKitSnapshotTransport.containerID))
+        XCTAssertTrue(services.contains("CloudKit"))
+    }
 }
