@@ -158,6 +158,16 @@ struct PanelSettingsView: View {
     @AppStorage(UsageStyle.key, store: .standard) private var styleRaw = UsageStyle.defaultValue.rawValue
     @State private var showsAcknowledgements = false
 
+    private var cloudSyncCaption: String {
+        if preferences.cloudSyncStopping {
+            return "送信の終了を待っています。"
+        }
+        if preferences.cloudSyncEnabled && !CloudKitSnapshotTransport.hasCloudKitEntitlements() {
+            return "このビルドにはiCloud CloudKit権限が含まれていないため、現在は送信されません（プロビジョニング済み署名ビルドが必要です）。"
+        }
+        return "初期設定はオフです。オンにすると対応する使用率とリセット時刻を自分のiCloudに保存します。利用には対応するiCloud設定が必要です。"
+    }
+
     var body: some View {
         ScrollView {
         VStack(alignment: .leading, spacing: 12) {
@@ -174,7 +184,7 @@ struct PanelSettingsView: View {
                 get: { preferences.cloudSyncEnabled },
                 set: { preferences.setCloudSyncEnabled($0) }
             )).disabled(preferences.cloudSyncStopping)
-            Text(preferences.cloudSyncStopping ? "送信の終了を待っています。" : "初期設定はオフです。オンにすると対応する使用率とリセット時刻を自分のiCloudに保存します。利用には対応するiCloud設定が必要です。")
+            Text(cloudSyncCaption)
                 .font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
             Divider()
             Toggle("アカウント名を一部伏せて表示", isOn: $preferences.showAccountNames)

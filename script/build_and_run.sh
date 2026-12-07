@@ -67,7 +67,35 @@ if [[ -z "${USAGERINGS_SIGN_IDENTITY:-}" ]]; then
     | /usr/bin/awk '/"Apple Development:/ { print $2; exit }')"
 fi
 SIGN_IDENTITY="${USAGERINGS_SIGN_IDENTITY:--}"
-/usr/bin/codesign --force --deep --sign "$SIGN_IDENTITY" "$APP_BUNDLE" >/dev/null
+rm -f "$APP_CONTENTS/embedded.provisionprofile"
+if [[ -n "${USAGERINGS_PROVISIONING_PROFILE:-}" ]]; then
+  if [[ "$VARIANT" != "multi" ]]; then
+    echo "error: USAGERINGS_PROVISIONING_PROFILE is only supported for the multi/usagerings variant" >&2
+    exit 2
+  fi
+  if [[ "$SIGN_IDENTITY" == "-" ]]; then
+    echo "error: CloudKit entitlements require a non-adhoc signing identity (set USAGERINGS_SIGN_IDENTITY)" >&2
+    exit 2
+  fi
+  if [[ ! -f "$USAGERINGS_PROVISIONING_PROFILE" ]]; then
+    echo "error: provisioning profile not found: $USAGERINGS_PROVISIONING_PROFILE" >&2
+    exit 2
+  fi
+  # Sign nested Sparkle helpers and framework inside-out without app entitlements
+  # (never pass --deep with --entitlements, which would stamp restricted iCloud
+  # entitlements onto Sparkle helpers that have no matching provisioning profile).
+  SPARKLE="$APP_FRAMEWORKS/Sparkle.framework"
+  while IFS= read -r nested; do
+    /usr/bin/codesign --force --sign "$SIGN_IDENTITY" "$nested" >/dev/null
+  done < <(/usr/bin/find "$SPARKLE/Versions/B" \( -name "*.xpc" -o -name "*.app" \) -prune -print; /usr/bin/find "$SPARKLE/Versions/B" -maxdepth 1 -name Autoupdate)
+  /usr/bin/codesign --force --sign "$SIGN_IDENTITY" "$SPARKLE" >/dev/null
+  cp "$USAGERINGS_PROVISIONING_PROFILE" "$APP_CONTENTS/embedded.provisionprofile"
+  /usr/bin/codesign --force --sign "$SIGN_IDENTITY" \
+    --entitlements "$ROOT_DIR/Support/UsageRings-CloudKit.entitlements" \
+    "$APP_BUNDLE" >/dev/null
+else
+  /usr/bin/codesign --force --deep --sign "$SIGN_IDENTITY" "$APP_BUNDLE" >/dev/null
+fi
 
 open_app() {
   /usr/bin/open -n "$APP_BUNDLE"

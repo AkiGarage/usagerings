@@ -69,12 +69,17 @@ struct CloudKitSnapshotTransport: CloudSnapshotTransport {
     private var container: CKContainer { CKContainer(identifier: Self.containerID) }
     var database: CloudSnapshotDatabase? = nil
 
-    func accountAvailable() async throws -> Bool {
+    static func hasCloudKitEntitlements() -> Bool {
         guard let task = SecTaskCreateFromSelf(nil),
               let containers = SecTaskCopyValueForEntitlement(task, "com.apple.developer.icloud-container-identifiers" as CFString, nil) as? [String],
               containers.contains(Self.containerID),
               let services = SecTaskCopyValueForEntitlement(task, "com.apple.developer.icloud-services" as CFString, nil) as? [String],
               services.contains("CloudKit") else { return false }
+        return true
+    }
+
+    func accountAvailable() async throws -> Bool {
+        guard Self.hasCloudKitEntitlements() else { return false }
         return try await container.accountStatus() == .available
     }
 
@@ -138,6 +143,8 @@ struct RetryPolicy {
 final class CloudSnapshotSender {
     static let stateKey = "cloudSnapshotSenderStateV1"
     static let interval: TimeInterval = 60
+    // Genuine Gemini readings sync alongside Codex, Claude and Grok; Antigravity is never a Gemini alias.
+    static let syncedProviders: Set<ProviderID> = [.codex, .claude, .grok, .gemini]
     private let defaults: UserDefaults
     private let transport: CloudSnapshotTransport
     private var state: CloudSenderState
@@ -221,17 +228,26 @@ final class CloudSnapshotSender {
     private func makeReadings(_ snapshot: MultiUsageSnapshot, now: Date) -> ([CloudReading], Date) {
         var result: [CloudReading] = []
         var oldest: Date?
-        for section in snapshot.sections where [ProviderID.codex, .claude, .grok].contains(section.provider) {
-            if section.failureText != nil, let previous = state.lastReadings,
+        var fallbackOldest: Date?
+        for section in snapshot.sections where Self.syncedProviders.contains(section.provider) {
+            let geminiAgedOut = section.provider == .gemini &&
+                !section.windows.isEmpty &&
+                section.windows.allSatisfy { limit in
+                    guard let observed = limit.observedAt else { return true }
+                    return now.timeIntervalSince(observed) >= GeminiReadPolicy.staleAfter
+                }
+            if section.failureText != nil || section.isStale || geminiAgedOut,
+               let previous = state.lastReadings,
                let observed = state.lastObservedAt, observed <= now {
                 let failed = previous.filter { $0.provider == section.provider.rawValue }
                 if !failed.isEmpty {
-                    oldest = oldest.map { min($0, observed) } ?? observed
+                    fallbackOldest = fallbackOldest.map { min($0, observed) } ?? observed
                     result += failed.map { CloudReading(provider: $0.provider, accountID: $0.accountID,
                         window: $0.window, remainingPercent: nil, resetAt: nil, availability: "unavailable") }
                     continue
                 }
             }
+            if section.isStale || geminiAgedOut { continue }
             let accounts = section.displayAccounts
             let multi = accounts.count > 1
             var seen = Set<String>()
@@ -256,6 +272,7 @@ final class CloudSnapshotSender {
                 guard let observed = limit.observedAt else { continue }
                 guard observed.timeIntervalSince1970.isFinite, observed.timeIntervalSince1970 >= 0,
                       observed <= now else { continue }
+                if section.provider == .gemini, now.timeIntervalSince(observed) >= GeminiReadPolicy.staleAfter { continue }
                 oldest = oldest.map { min($0, observed) } ?? observed
                 seen.insert(readingKey)
                 let id = state.accountIDs[key] ?? UUID()
@@ -269,6 +286,6 @@ final class CloudSnapshotSender {
                                            resetAt: unavailable ? nil : reset, availability: unavailable ? "unavailable" : "available"))
             }
         }
-        return (result.sorted { "\($0.provider)/\($0.accountID)/\($0.window)" < "\($1.provider)/\($1.accountID)/\($1.window)" }, oldest ?? snapshot.updatedAt)
+        return (result.sorted { "\($0.provider)/\($0.accountID)/\($0.window)" < "\($1.provider)/\($1.accountID)/\($1.window)" }, oldest ?? fallbackOldest ?? snapshot.updatedAt)
     }
 }
