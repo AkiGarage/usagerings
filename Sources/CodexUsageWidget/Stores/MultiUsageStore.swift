@@ -81,7 +81,7 @@ final class MultiUsageStore: ObservableObject {
     @Published private(set) var opacityHUDPercent: Int?
     /// Current Claude account choice and its plain-Japanese reason (nil when not applicable).
     @Published private(set) var claudeChoice: ClaudeAccountPolicy.Decision?
-    private var rawSnapshot: MultiUsageSnapshot?
+    var rawSnapshot: MultiUsageSnapshot?
     private var lastClaudeDecision: ClaudeAccountPolicy.Decision?
     /// Injected for tests; nil disables publishing the decision file.
     var claudeChoiceURL: URL? = nil
@@ -193,16 +193,18 @@ final class MultiUsageStore: ObservableObject {
     }
 
     /// Swap in the latest cached Claude section immediately when a background CLI probe finishes.
-    func applyClaudeUpdate() {
+    func applyClaudeUpdate(accounts: [ClaudeCLIAccount]? = nil) {
         guard case let .live(service, _) = dataSource,
               let claudeCLI = service.claudeUsage,
               let raw = rawSnapshot else { return }
         let now = Date()
-        guard let result = claudeCLI.cachedSection(accounts: ClaudeCLIAccountSettings.load(), now: now, timeZone: .current) else { return }
+        guard let result = claudeCLI.cachedSection(accounts: accounts ?? ClaudeCLIAccountSettings.load(), now: now, timeZone: .current) else { return }
         var updated = result.section
         if let existing = raw.sections.first(where: { $0.provider == .claude }) {
             updated.claudeProfileBlocks = existing.claudeProfileBlocks
             updated.claudeRemoteFailureText = existing.claudeRemoteFailureText
+            updated.claudeRemoteSlot = existing.claudeRemoteSlot
+            updated.claudeProfileLabels = existing.claudeProfileLabels
         }
         let sections = MultiUsageSnapshot.ordered(raw.sections.filter { $0.provider != .claude } + [updated])
         let merged = MultiUsageSnapshot(sections: sections, codexSnapshot: raw.codexSnapshot,

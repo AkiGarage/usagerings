@@ -314,6 +314,36 @@ final class ClaudeCLIUsageTests: XCTestCase {
         XCTAssertEqual(section.claudeProfileNotices.first?.name, "Claude logs B")
         XCTAssertEqual(section.claudeProfileNotices.first?.failureText, "SSH host unreachable")
     }
+
+    @MainActor
+    func testApplyClaudeUpdatePreservesSingleClaudeBRemoteSlotAndProfileLabels() async throws {
+        let now = Date()
+        let usage = ClaudeCLIUsage(runner: { _, _ in
+            CodexUsageService.CommandResult(terminationStatus: 0, stdout: Self.json(20, 40), stderr: Data())
+        })
+        await usage.refreshNow([b], timeZone: .current, now: { now })
+        let service = MultiUsageService(
+            commandRunner: { _ in CodexUsageService.CommandResult(terminationStatus: 0, stdout: Data("[]".utf8), stderr: Data()) },
+            claudeCLI: usage
+        )
+        let store = MultiUsageStore(service: service, snapshotURLs: [])
+        var initial = ProviderSection(provider: .claude, windows: [], stats: [], failureText: nil)
+        initial.claudeProfileBlocks = [0: ClaudeBlock(kind: .session, resetAt: now.addingTimeInterval(3600), timeZoneKnown: true)]
+        initial.claudeRemoteFailureText = "SSH host unreachable"
+        initial.claudeRemoteSlot = 0
+        initial.claudeProfileLabels = [0: "B"]
+        store.rawSnapshot = MultiUsageSnapshot(sections: [initial], codexSnapshot: nil, updatedAt: now)
+
+        store.applyClaudeUpdate(accounts: [b])
+
+        let claude = try XCTUnwrap(store.snapshot.sections.first { $0.provider == .claude })
+        XCTAssertEqual(claude.claudeRemoteSlot, 0)
+        XCTAssertEqual(claude.claudeProfileLabels, [0: "B"])
+        XCTAssertEqual(claude.claudeProfileNotices.count, 1)
+        XCTAssertEqual(claude.claudeProfileNotices.first?.profile, 0)
+        XCTAssertEqual(claude.claudeProfileNotices.first?.name, "Claude logs B")
+        XCTAssertEqual(claude.claudeProfileNotices.first?.failureText, "SSH host unreachable")
+    }
 }
 
 actor StubClaudeLogin {
