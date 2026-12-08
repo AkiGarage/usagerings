@@ -32,6 +32,40 @@ struct ClaudeRateLimitMonitor: Sendable {
         return result
     }
 
+    static func accounts(home: URL, cliAccounts: [ClaudeCLIAccount]) -> (accounts: [Int: [URL]], remoteSlot: Int?) {
+        func email(at url: URL) -> String? {
+            guard let data = try? Data(contentsOf: url),
+                  let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+                  let account = json["oauthAccount"] as? [String: Any],
+                  let value = account["emailAddress"] as? String, !value.isEmpty else { return nil }
+            return value.lowercased()
+        }
+        let mainEmail = email(at: home.appendingPathComponent(".claude.json"))
+            ?? email(at: home.appendingPathComponent(".claude/.claude.json"))
+        let bPath = home.appendingPathComponent(".claude-b").standardizedFileURL.path
+        var result: [Int: [URL]] = [:]
+        var remoteSlot: Int? = nil
+        for (index, account) in cliAccounts.enumerated() {
+            let base: URL
+            if let dir = account.configDir {
+                base = URL(fileURLWithPath: dir, isDirectory: true)
+            } else {
+                base = home.appendingPathComponent(".claude", isDirectory: true)
+            }
+            var roots = [base.appendingPathComponent("projects", isDirectory: true)]
+            if account.configDir != nil,
+               let mainEmail,
+               email(at: base.appendingPathComponent(".claude.json")) == mainEmail {
+                roots.append(home.appendingPathComponent(".claude/projects", isDirectory: true))
+            }
+            result[index] = roots
+            if base.standardizedFileURL.path == bPath {
+                remoteSlot = index
+            }
+        }
+        return (result, remoteSlot)
+    }
+
     /// Slot (0 = A, 1 = B) owning ~/.claude, by matching signed-in emails; nil when unknown.
     static func defaultDirSlot(home: URL) -> Int? {
         func email(_ path: String) -> String? {
@@ -48,27 +82,49 @@ struct ClaudeRateLimitMonitor: Sendable {
     }
     let accounts: [Int: [URL]]
     let remote: (any ClaudeRateLimitRemote)?
+    let remoteSlot: Int?
+    let useDynamicCLIAccounts: Bool
     private let files: ClaudeRateLimitFiles
 
     init(accounts: [Int: [URL]] = Self.defaultAccounts,
-         remote: (any ClaudeRateLimitRemote)? = nil, fileManager: FileManager = .default) {
+         remote: (any ClaudeRateLimitRemote)? = nil,
+         remoteSlot: Int? = 1,
+         useDynamicCLIAccounts: Bool = false,
+         fileManager: FileManager = .default) {
         self.accounts = accounts
         self.remote = remote
+        self.remoteSlot = remoteSlot
+        self.useDynamicCLIAccounts = useDynamicCLIAccounts
         self.files = ClaudeRateLimitFiles(fileManager: fileManager)
     }
 
     static func live() -> Self {
-        Self(remote: ClaudeRateLimitSSH.shared)
+        Self(remote: ClaudeRateLimitSSH.shared, useDynamicCLIAccounts: true)
     }
 
     func remoteFailureText() async -> String? {
         await remote?.failureText()
     }
 
-    func blocks(now: Date) async -> [Int: ClaudeBlock] {
-        let remoteLines = await remote?.lines() ?? []
+    func blocks(now: Date, cliAccounts: [ClaudeCLIAccount]? = nil,
+                home: URL = FileManager.default.homeDirectoryForCurrentUser) async -> [Int: ClaudeBlock] {
+        let resolvedAccounts: [Int: [URL]]
+        let resolvedRemoteSlot: Int?
+        if useDynamicCLIAccounts, let cliAccounts, !cliAccounts.isEmpty {
+            let mapped = Self.accounts(home: home, cliAccounts: cliAccounts)
+            resolvedAccounts = mapped.accounts
+            resolvedRemoteSlot = mapped.remoteSlot
+        } else {
+            resolvedAccounts = accounts
+            resolvedRemoteSlot = remoteSlot
+        }
+        let remoteLines = (remote != nil && resolvedRemoteSlot != nil) ? (await remote?.lines() ?? []) : []
         var result: [Int: ClaudeBlock] = [:]
-        for account in Set(accounts.keys).union(remote == nil ? [] : [1]) {
+        var slots = Set(resolvedAccounts.keys)
+        if remote != nil, let resolvedRemoteSlot {
+            slots.insert(resolvedRemoteSlot)
+        }
+        for account in slots {
             var latest: (timestamp: Date, block: ClaudeBlock)?
             var normalTimestamp: Date?
             func consume(_ line: String) {
@@ -83,8 +139,8 @@ struct ClaudeRateLimitMonitor: Sendable {
                 case .other: break
                 }
             }
-            for line in await files.lines(roots: accounts[account] ?? [], now: now) { consume(line) }
-            if account == 1 { remoteLines.forEach(consume) }
+            for line in await files.lines(roots: resolvedAccounts[account] ?? [], now: now) { consume(line) }
+            if let resolvedRemoteSlot, account == resolvedRemoteSlot { remoteLines.forEach(consume) }
             if let latest, latest.block.isActive(at: now),
                normalTimestamp == nil || normalTimestamp! <= latest.timestamp {
                 result[account] = latest.block

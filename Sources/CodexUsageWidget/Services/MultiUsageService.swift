@@ -58,10 +58,11 @@ struct MultiUsageService: Sendable {
         async let deepseek = fetchProviderUnlessDisabled(.deepseek, disabled: disabled, now: now, timeZone: timeZone, calendar: calendar)
         async let opendesign = fetchOpenDesignUnlessDisabled(disabled: disabled, now: now)
         async let tickets = disabled.contains(.zai) ? nil : zaiTicketClient?.fetch()
-        async let blocks = disabled.contains(.claude) ? nil : claudeRateLimitMonitor?.blocks(now: now)
+        let cliAccounts = disabled.contains(.claude) ? [] : ClaudeCLIAccountSettings.load()
+        async let blocks = disabled.contains(.claude) ? nil : claudeRateLimitMonitor?.blocks(now: now, cliAccounts: cliAccounts)
         let (codexResult, zaiResult, openDesignResult, ticketResult, blockResult) =
             await (codex, zai, opendesign, tickets, blocks)
-        let cliClaude = disabled.contains(.claude) ? nil : claudeCLI?.section(accounts: ClaudeCLIAccountSettings.load(), now: now, timeZone: timeZone)
+        let cliClaude = disabled.contains(.claude) ? nil : claudeCLI?.section(accounts: cliAccounts, now: now, timeZone: timeZone)
         var proxy = await [antigravity.section, grok.section]
         if !disabled.contains(.claude) {
             if claudeCLI != nil {
@@ -71,11 +72,19 @@ struct MultiUsageService: Sendable {
             }
         }
         let sshFailure = disabled.contains(.claude) ? nil : await claudeRateLimitMonitor?.remoteFailureText()
+        let dynamicMapping = (claudeRateLimitMonitor?.useDynamicCLIAccounts == true && !cliAccounts.isEmpty)
+            ? ClaudeRateLimitMonitor.accounts(home: FileManager.default.homeDirectoryForCurrentUser, cliAccounts: cliAccounts)
+            : nil
+        let profileLabels = Dictionary(uniqueKeysWithValues: cliAccounts.enumerated().map { ($0.offset, $0.element.label) })
         let proxyWithBlocks = proxy.map { section in
             var section = section
             if section.provider == .claude {
                 section.claudeProfileBlocks = blockResult ?? [:]
                 section.claudeRemoteFailureText = sshFailure
+                if let dynamicMapping {
+                    section.claudeRemoteSlot = dynamicMapping.remoteSlot
+                    section.claudeProfileLabels = profileLabels
+                }
             }
             return section
         }
