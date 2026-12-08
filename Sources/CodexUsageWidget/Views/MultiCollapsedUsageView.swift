@@ -178,17 +178,10 @@ struct CollapsedUsageBar: Identifiable {
         func antigravityBars(_ windows: [UsageLimit], account: Int? = nil, accountID: AccountID? = nil,
                             failureText: String? = nil) -> [Self] {
             let groups = Dictionary(grouping: windows) { ServiceRowModel.antigravityGroupName($0.title) }
-            // Keep every returned group, including new groups, with the main pools ordered stably.
-            let names = Set(groups.keys).union(ServiceRowModel.antigravityGroupNames)
+            // Always render only the canonical Antigravity pools in stable order so
+            // unrecognized per-model fallback titles can never spawn extra rings.
+            let names = ServiceRowModel.antigravityGroupNames
                 .filter { !hiddenAntigravityGroups.contains($0) }
-                .sorted { lhs, rhs in
-                func rank(_ name: String) -> Int {
-                    if name == "Gemini Models" { return 0 }
-                    if name == "Claude and GPT models" { return 1 }
-                    return 2
-                }
-                return rank(lhs) == rank(rhs) ? lhs < rhs : rank(lhs) < rank(rhs)
-            }
             return names.map { name in
                 let groupWindows = groups[name] ?? []
                 let prefix = account.map { "antigravity-\($0)-" } ?? "antigravity-"

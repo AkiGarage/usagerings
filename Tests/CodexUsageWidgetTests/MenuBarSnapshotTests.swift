@@ -45,7 +45,9 @@ final class MenuBarSnapshotTests: XCTestCase {
     func testRingTabGeometryGrowsWithGroupsAndZoom() {
         var snapshot = fixture()
         var sections = snapshot.sections
-        sections[0].windows.append(UsageLimit(title: "Additional group · Daily", leftPercent: 40, resetText: ""))
+        sections.append(ProviderSection(provider: .gemini,
+                                        windows: [UsageLimit(title: "5h", leftPercent: 40, resetText: "")],
+                                        stats: [], failureText: nil))
         snapshot = MultiUsageSnapshot(sections: sections, codexSnapshot: nil, updatedAt: snapshot.updatedAt)
         XCTAssertEqual(CollapsedUsageBar.bars(for: snapshot).count, 8)
         let base = MultiCollapsedUsageView.size(for: fixture(), menuBarHeight: 37)

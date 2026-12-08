@@ -282,14 +282,30 @@ struct ServiceRowModel: Identifiable {
 
     static let antigravityGroupNames = ["Gemini Models", "Claude and GPT models"]
 
-    /// Shared by panel rows and rings so aliases resolve to the same account/group.
+    /// Shared by panel rows and rings so aliases and per-model fallback titles
+    /// resolve to the same canonical Antigravity pool.
     static func antigravityGroupName(_ title: String) -> String {
         let name = title.components(separatedBy: " · ")[0]
         if let exact = antigravityGroupNames.first(where: { $0.caseInsensitiveCompare(name) == .orderedSame }) {
             return exact
         }
-        let short = antigravityName(groupName(title))
-        return antigravityGroupNames.first { antigravityName($0) == short } ?? short
+        let candidate = groupName(title)
+        let short = antigravityName(candidate)
+        if let matched = antigravityGroupNames.first(where: { antigravityName($0) == short }) {
+            return matched
+        }
+        // CodexBar falls back to per-model quotas ("Gemini 3 Pro", "Claude Sonnet 4.5",
+        // "GPT-OSS 120B", etc.) when Antigravity's quota summary endpoint is unavailable.
+        let lower = candidate.lowercased()
+        if lower.contains("claude") || lower.contains("gpt") || lower.contains("opus")
+            || lower.contains("sonnet") || lower.contains("haiku")
+            || lower.contains("openai") || lower.contains("anthropic") {
+            return "Claude and GPT models"
+        }
+        if lower.contains("gemini") {
+            return "Gemini Models"
+        }
+        return short
     }
 }
 
