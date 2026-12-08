@@ -78,7 +78,8 @@ struct ClaudeProfileNotice: Equatable, Sendable, Identifiable {
     let failureText: String?
 
     var id: String { "claude-profile-\(profile)" }
-    var name: String { "Claude logs \(ProviderSection.accountSuffix(profile))" }
+    var label: String? = nil
+    var name: String { "Claude logs \(label ?? ProviderSection.accountSuffix(profile))" }
 }
 
 struct ProviderSection: Equatable, Sendable, Identifiable {
@@ -94,6 +95,8 @@ struct ProviderSection: Equatable, Sendable, Identifiable {
     var claudeProfileBlocks: [Int: ClaudeBlock] = [:]
     var accounts: [ProviderAccount] = []
     var claudeRemoteFailureText: String? = nil
+    var claudeRemoteSlot: Int? = 1
+    var claudeProfileLabels: [Int: String] = [:]
     /// Fetch evidence, independent of display messages such as "no configured accounts".
     var accountInventoryComplete: Bool? = nil
     var isStale = false
@@ -101,10 +104,14 @@ struct ProviderSection: Equatable, Sendable, Identifiable {
     var allowsAccountWindowFallback = true
 
     var claudeProfileNotices: [ClaudeProfileNotice] {
-        let profiles = Set(claudeProfileBlocks.keys).union(claudeRemoteFailureText == nil ? [] : [1])
+        var profiles = Set(claudeProfileBlocks.keys)
+        if claudeRemoteFailureText != nil, let slot = claudeRemoteSlot {
+            profiles.insert(slot)
+        }
         return profiles.sorted().map {
             ClaudeProfileNotice(profile: $0, block: claudeProfileBlocks[$0],
-                                failureText: $0 == 1 ? claudeRemoteFailureText : nil)
+                                failureText: $0 == claudeRemoteSlot ? claudeRemoteFailureText : nil,
+                                label: claudeProfileLabels[$0])
         }
     }
 

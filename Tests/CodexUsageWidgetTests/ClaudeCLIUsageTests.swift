@@ -273,6 +273,77 @@ final class ClaudeCLIUsageTests: XCTestCase {
         for _ in 0..<200 where calls.count < 1 { try? await Task.sleep(for: .milliseconds(5)) }
         XCTAssertGreaterThanOrEqual(calls.count, 1)
     }
+
+    func testDetectedAccountsRespectsShimDisabledFlagAndPreservesRevival() throws {
+        let tmp = FileManager.default.temporaryDirectory.appendingPathComponent("usagerings-shim-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: tmp.appendingPathComponent(".claude-a"), withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(at: tmp.appendingPathComponent(".claude-b"), withIntermediateDirectories: true)
+        let shimDir = tmp.appendingPathComponent(".local/share/claude-shim")
+        try FileManager.default.createDirectory(at: shimDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tmp) }
+
+        let conf = shimDir.appendingPathComponent("accounts.conf")
+        try "A_DIR=\"$HOME/.claude-a\"; B_DIR=\"$HOME/.claude-b\"\nA_DISABLED=1\n".write(to: conf, atomically: true, encoding: .utf8)
+        let singleB = ClaudeCLIAccountSettings.detected(home: tmp.path, isDirectory: ClaudeCLIAccountSettings.directoryExists)
+        XCTAssertEqual(singleB, [ClaudeCLIAccount(label: "B", configDir: tmp.path + "/.claude-b")])
+
+        // Commenting out A_DISABLED=1 revives two-account auto-detection immediately.
+        try "A_DIR=\"$HOME/.claude-a\"; B_DIR=\"$HOME/.claude-b\"\n# A_DISABLED=1\n".write(to: conf, atomically: true, encoding: .utf8)
+        let both = ClaudeCLIAccountSettings.detected(home: tmp.path, isDirectory: ClaudeCLIAccountSettings.directoryExists)
+        XCTAssertEqual(both.map(\.label), ["A", "B"])
+    }
+
+    func testSingleClaudeBAccountMapsMonitorRemoteSlotAndProfileNoticeToSlotZero() async throws {
+        let tmp = FileManager.default.temporaryDirectory.appendingPathComponent("usagerings-mon-\(UUID().uuidString)")
+        let bProjects = tmp.appendingPathComponent(".claude-b/projects")
+        try FileManager.default.createDirectory(at: bProjects, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tmp) }
+
+        let singleB = [ClaudeCLIAccount(label: "B", configDir: tmp.appendingPathComponent(".claude-b").path)]
+        let mapped = ClaudeRateLimitMonitor.accounts(home: tmp, cliAccounts: singleB)
+        XCTAssertEqual(mapped.remoteSlot, 0)
+        XCTAssertEqual(mapped.accounts.keys.sorted(), [0])
+        XCTAssertEqual(mapped.accounts[0]?.first?.standardizedFileURL.path, bProjects.standardizedFileURL.path)
+
+        var section = ProviderSection(provider: .claude, windows: [], stats: [], failureText: nil)
+        section.claudeRemoteFailureText = "SSH host unreachable"
+        section.claudeRemoteSlot = mapped.remoteSlot
+        section.claudeProfileLabels = [0: "B"]
+        XCTAssertEqual(section.claudeProfileNotices.count, 1)
+        XCTAssertEqual(section.claudeProfileNotices.first?.profile, 0)
+        XCTAssertEqual(section.claudeProfileNotices.first?.name, "Claude logs B")
+        XCTAssertEqual(section.claudeProfileNotices.first?.failureText, "SSH host unreachable")
+    }
+
+    @MainActor
+    func testApplyClaudeUpdatePreservesSingleClaudeBRemoteSlotAndProfileLabels() async throws {
+        let now = Date()
+        let usage = ClaudeCLIUsage(runner: { _, _ in
+            CodexUsageService.CommandResult(terminationStatus: 0, stdout: Self.json(20, 40), stderr: Data())
+        })
+        await usage.refreshNow([b], timeZone: .current, now: { now })
+        let service = MultiUsageService(
+            commandRunner: { _ in CodexUsageService.CommandResult(terminationStatus: 0, stdout: Data("[]".utf8), stderr: Data()) },
+            claudeCLI: usage
+        )
+        let store = MultiUsageStore(service: service, snapshotURLs: [])
+        var initial = ProviderSection(provider: .claude, windows: [], stats: [], failureText: nil)
+        initial.claudeProfileBlocks = [0: ClaudeBlock(kind: .session, resetAt: now.addingTimeInterval(3600), timeZoneKnown: true)]
+        initial.claudeRemoteFailureText = "SSH host unreachable"
+        initial.claudeRemoteSlot = 0
+        initial.claudeProfileLabels = [0: "B"]
+        store.rawSnapshot = MultiUsageSnapshot(sections: [initial], codexSnapshot: nil, updatedAt: now)
+
+        store.applyClaudeUpdate(accounts: [b])
+
+        let claude = try XCTUnwrap(store.snapshot.sections.first { $0.provider == .claude })
+        XCTAssertEqual(claude.claudeRemoteSlot, 0)
+        XCTAssertEqual(claude.claudeProfileLabels, [0: "B"])
+        XCTAssertEqual(claude.claudeProfileNotices.count, 1)
+        XCTAssertEqual(claude.claudeProfileNotices.first?.profile, 0)
+        XCTAssertEqual(claude.claudeProfileNotices.first?.name, "Claude logs B")
+        XCTAssertEqual(claude.claudeProfileNotices.first?.failureText, "SSH host unreachable")
+    }
 }
 
 actor StubClaudeLogin {

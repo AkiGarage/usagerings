@@ -27,17 +27,35 @@ enum ClaudeCLIAccountSettings {
     static let key = "claudeCLIAccounts"
 
     static func load(defaults: UserDefaults = .standard, home: String = NSHomeDirectory(),
-                     isDirectory: (String) -> Bool = Self.directoryExists) -> [ClaudeCLIAccount] {
+                     isDirectory: (String) -> Bool = Self.directoryExists,
+                     disabledAccounts: Set<String>? = nil) -> [ClaudeCLIAccount] {
         if let data = defaults.data(forKey: key),
            let stored = try? JSONDecoder().decode([ClaudeCLIAccount].self, from: data), !stored.isEmpty {
             return stored
         }
-        return detected(home: home, isDirectory: isDirectory)
+        return detected(home: home, isDirectory: isDirectory, disabledAccounts: disabledAccounts)
     }
 
-    static func detected(home: String, isDirectory: (String) -> Bool) -> [ClaudeCLIAccount] {
+    /// Reads optional `A_DISABLED=1` / `B_DISABLED=1` flags from `~/.local/share/claude-shim/accounts.conf`.
+    /// Read-only; missing or unreadable files return an empty set so multi-account detection still works.
+    static func disabledShimAccounts(home: String) -> Set<String> {
+        let path = home + "/.local/share/claude-shim/accounts.conf"
+        guard let text = try? String(contentsOfFile: path, encoding: .utf8) else { return [] }
+        var disabled: Set<String> = []
+        for raw in text.split(whereSeparator: \.isNewline) {
+            let line = raw.split(separator: "#", maxSplits: 1, omittingEmptySubsequences: false).first?
+                .trimmingCharacters(in: .whitespaces) ?? ""
+            if line == "A_DISABLED=1" { disabled.insert("A") }
+            if line == "B_DISABLED=1" { disabled.insert("B") }
+        }
+        return disabled
+    }
+
+    static func detected(home: String, isDirectory: (String) -> Bool,
+                         disabledAccounts: Set<String>? = nil) -> [ClaudeCLIAccount] {
+        let disabled = disabledAccounts ?? disabledShimAccounts(home: home)
         let found = [("A", "/.claude-a"), ("B", "/.claude-b")]
-            .filter { isDirectory(home + $0.1) }
+            .filter { !disabled.contains($0.0) && isDirectory(home + $0.1) }
             .map { ClaudeCLIAccount(label: $0.0, configDir: home + $0.1) }
         return found.isEmpty ? [ClaudeCLIAccount(label: "Claude", configDir: nil)] : found
     }
