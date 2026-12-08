@@ -163,6 +163,36 @@ final class MultiProviderParserTests: XCTestCase {
         XCTAssertTrue(bars.allSatisfy { $0.limit != nil })
     }
 
+    func testAntigravityPerModelFallbackCollapsesIntoCanonicalPoolsWithoutExtraRings() throws {
+        // Reproduces CodexBar's "Antigravity quota summary unavailable; falling back to model quotas"
+        // where 14+ individual model windows are returned instead of the 2 summary pools.
+        let json = """
+        [{
+            "provider": "antigravity",
+            "usage": {
+                "extraRateWindows": [
+                    {"title": "Gemini 3 Pro (High)", "window": {"usedPercent": 58, "windowMinutes": 300, "resetsAt": "2026-10-16T16:00:00Z"}},
+                    {"title": "Gemini 3 Pro (Low)", "window": {"usedPercent": 58, "windowMinutes": 300, "resetsAt": "2026-10-16T16:00:00Z"}},
+                    {"title": "Gemini 3 Flash", "window": {"usedPercent": 20, "windowMinutes": 300, "resetsAt": "2026-10-16T16:00:00Z"}},
+                    {"title": "Claude Sonnet 4.5", "window": {"usedPercent": 58, "windowMinutes": 300, "resetsAt": "2026-10-16T16:00:00Z"}},
+                    {"title": "Claude Opus 4.6 (Thinking)", "window": {"usedPercent": 58, "windowMinutes": 300, "resetsAt": "2026-10-16T16:00:00Z"}},
+                    {"title": "GPT-OSS 120B (Medium)", "window": {"usedPercent": 58, "windowMinutes": 300, "resetsAt": "2026-10-16T16:00:00Z"}},
+                    {"title": "Unknown Model X", "window": {"usedPercent": 58, "windowMinutes": 300, "resetsAt": "2026-10-16T16:00:00Z"}}
+                ]
+            }
+        }]
+        """
+        let section = try parse(json, provider: .antigravity, now: fixedNow, timeZone: utc)
+        let snapshot = MultiUsageSnapshot(sections: [section], codexSnapshot: nil, updatedAt: fixedNow)
+        let bars = CollapsedUsageBar.bars(for: snapshot).filter { $0.provider == .antigravity }
+
+        XCTAssertEqual(bars.map(\.id), ["antigravity-Gemini Models", "antigravity-Claude and GPT models"])
+        let gemini = try XCTUnwrap(bars.first { $0.id == "antigravity-Gemini Models" })
+        let claudeGPT = try XCTUnwrap(bars.first { $0.id == "antigravity-Claude and GPT models" })
+        XCTAssertEqual(gemini.limit?.percentInt, 42)
+        XCTAssertEqual(claudeGPT.limit?.percentInt, 42)
+    }
+
     private func parse(
         _ json: String,
         provider: ProviderID,
