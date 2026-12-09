@@ -528,6 +528,392 @@ final class ClaudeResetGrantsTests: XCTestCase {
         XCTAssertFalse(stats.contains { $0.title == "Reset tickets" || $0.title == "リセットチケット" })
         XCTAssertTrue(stats.contains { $0.title == ClaudeCLIUsage.sourceTitle })
     }
+
+    func testNullOptionalGrantFieldsAndVariableFractionalTimestampsParseCleanly() {
+        let body = Self.json("""
+        {"cedar_ember":{"eligible":true,"grants":[
+          {"id":"spent-nulls","label":null,"type":null,"clears":null,"paused":null,"usable_now":null,"ends_at":null,"resets_left":0},
+          {"label":"New model launch: one Fable reset for Max","type":"full","clears":["five_hour","seven_day_overage_included"],
+           "resets_left":1,"paused":false,"usable_now":true,"ends_at":"2027-03-09T07:59:00.257642+00:00"},
+          {"type":"session","resets_left":1,"ends_at":"2027-03-10T01:02:03.5Z"},
+          {"type":"weekly","resets_left":1,"ends_at":"2027-03-11T01:02:03.123456789+0900"}
+        ]}}
+        """)
+        guard case .loaded(let grants) = ClaudeResetGrantsClient.parse(body) else {
+            return XCTFail("expected grants with null optional fields and fractional timestamps to parse")
+        }
+        XCTAssertEqual(grants.count, 4)
+        XCTAssertEqual(grants[0].resetsLeft, 0)
+        XCTAssertEqual(grants[0].kind, .unknown)
+        XCTAssertEqual(grants[1].kind, .fable)
+        XCTAssertEqual(grants[1].endsAt?.timeIntervalSince1970 ?? 0,
+                       ISO8601DateFormatter().date(from: "2027-03-09T07:59:00Z")!.timeIntervalSince1970 + 0.257,
+                       accuracy: 0.002)
+        XCTAssertEqual(grants[2].kind, .session)
+        XCTAssertEqual(grants[2].endsAt?.timeIntervalSince1970 ?? 0,
+                       ISO8601DateFormatter().date(from: "2027-03-10T01:02:03Z")!.timeIntervalSince1970 + 0.5,
+                       accuracy: 0.002)
+        XCTAssertEqual(grants[3].kind, .weekly)
+        XCTAssertEqual(grants[3].endsAt?.timeIntervalSince1970 ?? 0,
+                       ISO8601DateFormatter().date(from: "2027-03-10T16:02:03Z")!.timeIntervalSince1970 + 0.123,
+                       accuracy: 0.002)
+    }
+
+    func testFutureAndAliasGrantKindsClassifyWithoutOverclassifyingGenericLabels() {
+        let body = Self.json("""
+        {"cedar_ember":{"eligible":true,"grants":[
+          {"type":"five_hour","resets_left":1,"ends_at":"2027-01-16T01:00:00Z"},
+          {"type":"seven_day","resets_left":1,"ends_at":"2027-01-16T02:00:00Z"},
+          {"type":"fable","resets_left":1,"ends_at":"2027-01-16T03:00:00Z"},
+          {"type":"full","label":"New model launch: one Nova reset for Max","clears":["five_hour","seven_day_overage_included"],
+           "resets_left":1,"ends_at":"2027-01-16T04:00:00Z"},
+          {"type":"full","label":"Free limit reset","clears":["five_hour"],"resets_left":1,"ends_at":"2027-01-16T05:00:00Z"},
+          {"type":null,"label":"New model launch: one Fable reset","clears":["five_hour","seven_day"],"resets_left":1,"ends_at":"2027-01-16T06:00:00Z"}
+        ]}}
+        """)
+        guard case .loaded(let grants) = ClaudeResetGrantsClient.parse(body) else {
+            return XCTFail("expected loaded")
+        }
+        XCTAssertEqual(grants.map(\.kind), [.session, .weekly, .fable, .custom("Novaリセット"), .unknown, .unknown])
+        let stats = ClaudeResetGrantsClient.stats(for: .loaded(grants), accountIndex: 0, now: now, calendar: tokyoCalendar())
+        XCTAssertEqual(
+            ClaudeDesktopResetCacheTests.card(stats, 0),
+            "利用可能 6件||期限 1/16 10:00 JST（5時間リセット）;期限 1/16 11:00 JST（週リセット）;期限 1/16 12:00 JST（Fableリセット）;期限 1/16 13:00 JST（Novaリセット）;期限 1/16 14:00 JST;期限 1/16 15:00 JST"
+        )
+    }
+
+    func testCrossYearTicketExpiryIncludesYearInCardAndPanelStamp() throws {
+        let dec2026 = try XCTUnwrap(ISO8601DateFormatter().date(from: "2026-12-09T02:30:00Z"))
+        let body = Self.json("""
+        {"cedar_ember":{"eligible":true,"grants":[
+          {"id":"full-reset-2611","label":"One full limit reset (November 2026)","resets_total":1,"resets_left":0,
+           "ends_at":"2026-12-10T22:00:00+00:00","clears":["five_hour","seven_day","seven_day_overage_included"],
+           "paused":false,"usable_now":false,"type":"full"},
+          {"id":"launch-2610-fable","label":"New model launch: one Fable reset for Max, Team Premium and Enterprise Premium",
+           "resets_total":1,"resets_left":1,"ends_at":"2027-03-09T07:59:00+00:00",
+           "clears":["five_hour","seven_day_overage_included"],"paused":false,"usable_now":true,"type":"full"}
+        ]}}
+        """)
+        let outcome = ClaudeResetGrantsClient.parse(body)
+        let stats = ClaudeResetGrantsClient.stats(for: outcome, accountIndex: 0, now: dec2026, calendar: tokyoCalendar())
+        XCTAssertEqual(ClaudeDesktopResetCacheTests.card(stats, 0),
+                       "利用可能 1件||期限 2027/3/9 16:59 JST（Fableリセット）")
+        let nextYearDate = try XCTUnwrap(ISO8601DateFormatter().date(from: "2027-03-09T07:59:00Z"))
+        let sameYearDate = try XCTUnwrap(ISO8601DateFormatter().date(from: "2026-12-16T04:59:00Z"))
+        XCTAssertEqual(TicketList.stamp(nextYearDate, now: dec2026, calendar: tokyoCalendar()), "2027/03/09 16:59")
+        XCTAssertEqual(TicketList.stamp(sameYearDate, now: dec2026, calendar: tokyoCalendar()), "12/16 13:59")
+    }
+
+    func testOAuthTransientRateLimitRetainsHeldTicketsWithBackoffAndDropsOnExpiryTTLOrNewerZero() async throws {
+        let dec2026 = try XCTUnwrap(ISO8601DateFormatter().date(from: "2026-12-09T00:00:00Z"))
+        // Expires at +4000s (01:06:40Z = 10:06:40 JST), valid at t3 (+3603s) and expired inside t3's 3600s backoff.
+        let fableBody = Self.json("""
+        {"cedar_ember":{"eligible":true,"grants":[
+          {"label":"New model launch: one Fable reset for Max","type":"full",
+           "clears":["five_hour","seven_day_overage_included"],"resets_left":1,
+           "paused":false,"usable_now":true,"ends_at":"2026-12-09T01:06:40+00:00"}
+        ]}}
+        """)
+        let sequence = SequencedResponses([
+            (fableBody, 200, nil),
+            (Data(), 429, nil),
+            (Data(), 429, nil),
+            (Data(), 429, nil),
+            (Self.json(#"{"cedar_ember":{"eligible":true,"grants":[]}}"#), 200, nil)
+        ])
+        let client = tokenClient { _ in await sequence.next() }
+        let runner = CLIStub()
+        let usage = ClaudeCLIUsage(runner: { await runner.run($0, $1) }, grantsClient: client)
+        let account = ClaudeCLIAccount(label: "B", configDir: "/tmp/claude-b-test")
+
+        // 1. Initial OAuth 200 loads Fable ticket.
+        await usage.refreshNow([account], timeZone: .current, now: { dec2026 })
+        XCTAssertEqual(
+            ClaudeDesktopResetCacheTests.card(usage.cachedSection(accounts: [account], now: dec2026, timeZone: .current)?.section.stats ?? [], 0),
+            "利用可能 1件||期限 10:06 JST（Fableリセット）"
+        )
+
+        // 2. First 429 (+901s): ticket stays visible with dated rate-limit note; retry backs off 900s.
+        let t1 = dec2026.addingTimeInterval(901)
+        await usage.refreshNow([account], timeZone: .current, now: { t1 })
+        let card1 = ClaudeDesktopResetCacheTests.card(usage.cachedSection(accounts: [account], now: t1, timeZone: .current)?.section.stats ?? [], 0)
+        XCTAssertEqual(card1, "利用可能 1件|前回 09:00 JST 確認・取得制限中・09:30 JST 以降に再取得|期限 10:06 JST（Fableリセット）")
+
+        // 3. Second consecutive 429 (+1802s): backoff doubles to 1800s.
+        let t2 = t1.addingTimeInterval(901)
+        await usage.refreshNow([account], timeZone: .current, now: { t2 })
+        var count = await sequence.calls
+        XCTAssertEqual(count, 3)
+        // At +901s from t2 (inside 1800s backoff): no extra OAuth request fires.
+        await usage.refreshNow([account], timeZone: .current, now: { t2.addingTimeInterval(901) })
+        count = await sequence.calls
+        XCTAssertEqual(count, 3)
+
+        // 4. Third consecutive 429 (+1801s from t2): backoff caps at 3600s; ticket still visible.
+        let t3 = t2.addingTimeInterval(1801)
+        await usage.refreshNow([account], timeZone: .current, now: { t3 })
+        count = await sequence.calls
+        XCTAssertEqual(count, 4)
+        let card3 = ClaudeDesktopResetCacheTests.card(usage.cachedSection(accounts: [account], now: t3, timeZone: .current)?.section.stats ?? [], 0)
+        XCTAssertTrue(card3.hasPrefix("利用可能 1件|前回 09:00 JST 確認・取得制限中・"), card3)
+
+        // 5. Once the ticket's own ends_at passes (still inside t3's 3600s backoff), it drops out to 未確認.
+        let pastExpiry = dec2026.addingTimeInterval(4100)
+        await usage.refreshNow([account], timeZone: .current, now: { pastExpiry })
+        count = await sequence.calls
+        XCTAssertEqual(count, 4, "still inside 3600s backoff")
+        let expiredCard = ClaudeDesktopResetCacheTests.card(usage.cachedSection(accounts: [account], now: pastExpiry, timeZone: .current)?.section.stats ?? [], 0)
+        XCTAssertTrue(expiredCard.hasPrefix("未確認|取得制限中"), expiredCard)
+
+        // 6. Newer OAuth 200 returning empty grants clears the retained ticket immediately to 0件.
+        let t4 = t3.addingTimeInterval(3601)
+        await usage.refreshNow([account], timeZone: .current, now: { t4 })
+        count = await sequence.calls
+        XCTAssertEqual(count, 5)
+        XCTAssertEqual(
+            ClaudeDesktopResetCacheTests.card(usage.cachedSection(accounts: [account], now: t4, timeZone: .current)?.section.stats ?? [], 0),
+            "利用可能 0件||"
+        )
+
+        // 7. Long-lived ticket still expires from OAuth stale retention after 24h TTL.
+        let longBody = Self.json("""
+        {"cedar_ember":{"eligible":true,"grants":[
+          {"label":"New model launch: one Fable reset for Max","type":"full",
+           "clears":["five_hour","seven_day_overage_included"],"resets_left":1,
+           "paused":false,"usable_now":true,"ends_at":"2027-03-09T07:59:00+00:00"}
+        ]}}
+        """)
+        let ttlSeq = SequencedResponses([(longBody, 200, nil), (Data(), 429, nil)])
+        let ttlUsage = ClaudeCLIUsage(runner: { await runner.run($0, $1) },
+                                      maxCacheAge: 100_000,
+                                      grantsClient: tokenClient { _ in await ttlSeq.next() })
+        await ttlUsage.refreshNow([account], timeZone: .current, now: { dec2026 })
+        await ttlUsage.refreshNow([account], timeZone: .current, now: { dec2026.addingTimeInterval(901) })
+        let beforeTTL = ClaudeDesktopResetCacheTests.card(
+            ttlUsage.cachedSection(accounts: [account], now: dec2026.addingTimeInterval(ClaudeCLIUsage.oauthGrantsRetentionAge - 60), timeZone: .current)?.section.stats ?? [], 0
+        )
+        XCTAssertEqual(beforeTTL, "利用可能 1件|前回 12/9 09:00 JST 確認・取得制限中|期限 2027/3/9 16:59 JST（Fableリセット）")
+        let afterTTL = ClaudeDesktopResetCacheTests.card(
+            ttlUsage.cachedSection(accounts: [account], now: dec2026.addingTimeInterval(ClaudeCLIUsage.oauthGrantsRetentionAge + 1), timeZone: .current)?.section.stats ?? [], 0
+        )
+        XCTAssertTrue(afterTTL.hasPrefix("未確認|取得制限中"), afterTTL)
+    }
+
+    func testOAuthAuthFailureOrNewerDesktopZeroSupersedesRetainedOAuthTickets() async throws {
+        let t0 = try XCTUnwrap(ISO8601DateFormatter().date(from: "2026-12-09T00:00:00Z"))
+        let fableBody = Self.json("""
+        {"cedar_ember":{"eligible":true,"grants":[
+          {"label":"New model launch: one Fable reset for Max","type":"full",
+           "clears":["five_hour","seven_day_overage_included"],"resets_left":1,
+           "paused":false,"usable_now":true,"ends_at":"2027-03-09T07:59:00+00:00"}
+        ]}}
+        """)
+
+        // Case A: 401 unauthorized clears retained held tickets immediately.
+        let authSeq = SequencedResponses([(fableBody, 200, nil), (Data(), 401, nil)])
+        let usageAuth = ClaudeCLIUsage(runner: { await CLIStub().run($0, $1) },
+                                       grantsClient: tokenClient { _ in await authSeq.next() })
+        let account = ClaudeCLIAccount(label: "B", configDir: "/tmp/claude-b-auth")
+        await usageAuth.refreshNow([account], timeZone: .current, now: { t0 })
+        XCTAssertTrue(ClaudeDesktopResetCacheTests.card(usageAuth.section(accounts: [account], now: t0, timeZone: .current)?.section.stats ?? [], 0).hasPrefix("利用可能 1件|"))
+        let t1 = t0.addingTimeInterval(901)
+        await usageAuth.refreshNow([account], timeZone: .current, now: { t1 })
+        XCTAssertEqual(
+            ClaudeDesktopResetCacheTests.card(usageAuth.section(accounts: [account], now: t1, timeZone: .current)?.section.stats ?? [], 0),
+            "未確認|Claude Codeで再ログインしてください|"
+        )
+
+        // Case B: A newer Desktop 0-ticket reading supersedes older OAuth held tickets even after
+        // Desktop's 30-minute negative freshness expires and OAuth hits 429.
+        let desktopSeq = SequencedResponses([(fableBody, 200, nil), (Data(), 429, nil)])
+        let desktopState = DesktopStub()
+        let usageDesktop = ClaudeCLIUsage(
+            runner: { await CLIStub().run($0, $1) },
+            grantsClient: tokenClient { _ in await desktopSeq.next() },
+            desktopResets: { _, _ in desktopState.current }
+        )
+        await usageDesktop.refreshNow([account], timeZone: .current, now: { t0 })
+        XCTAssertTrue(ClaudeDesktopResetCacheTests.card(usageDesktop.section(accounts: [account], now: t0, timeZone: .current)?.section.stats ?? [], 0).hasPrefix("利用可能 1件|"))
+
+        desktopState.set(ClaudeDesktopResetCache.Reading(
+            outcome: .loaded([]), observedAt: t0.addingTimeInterval(600), organization: "11111111-2222-4333-8444-555555555555"
+        ))
+        // At t0 + 3000s (40 min after Desktop 0-ticket observation): Desktop negative is stale, OAuth hits 429.
+        // The older t0 OAuth ticket must NOT resurrect.
+        let tLater = t0.addingTimeInterval(3000)
+        await usageDesktop.refreshNow([account], timeZone: .current, now: { tLater })
+        let afterStaleDesktop = ClaudeDesktopResetCacheTests.card(usageDesktop.section(accounts: [account], now: tLater, timeZone: .current)?.section.stats ?? [], 0)
+        XCTAssertTrue(afterStaleDesktop.hasPrefix("未確認|取得制限中"), afterStaleDesktop)
+
+        // Case C (S1 + S4): While OAuth is still .loaded (inside 900s cooldown), a newer Desktop 0-ticket
+        // observation is already visible when onChange fires, and even if that Desktop cache later vanishes,
+        // the older .loaded OAuth ticket must NOT resurrect.
+        let org1 = "11111111-2222-4333-8444-555555555555"
+        let org2 = "aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee"
+        let s1Seq = SequencedResponses([(fableBody, 200, nil)])
+        let s1Desktop = DesktopStub()
+        let usageS1 = ClaudeCLIUsage(
+            runner: { await CLIStub().run($0, $1) },
+            grantsClient: tokenClient { _ in await s1Seq.next() },
+            desktopResets: { _, _ in s1Desktop.current }
+        )
+        await usageS1.refreshNow([account], timeZone: .current, now: { t0 })
+        s1Desktop.set(ClaudeDesktopResetCache.Reading(outcome: .loaded([]), observedAt: t0.addingTimeInterval(120), organization: org1))
+        let observedOnChange = CardCapture()
+        usageS1.setOnChange {
+            let stats = usageS1.cachedSection(accounts: [account], now: t0.addingTimeInterval(180), timeZone: .current)?.section.stats ?? []
+            observedOnChange.record(ClaudeDesktopResetCacheTests.card(stats, 0))
+        }
+        await usageS1.refreshNow([account], timeZone: .current, now: { t0.addingTimeInterval(180) })
+        XCTAssertEqual(observedOnChange.last, "利用可能 0件|Claude Desktop・09:02 JST 確認|")
+        usageS1.setOnChange(nil)
+        s1Desktop.set(nil)
+        await usageS1.refreshNow([account], timeZone: .current, now: { t0.addingTimeInterval(240) })
+        XCTAssertEqual(
+            ClaudeDesktopResetCacheTests.card(usageS1.cachedSection(accounts: [account], now: t0.addingTimeInterval(240), timeZone: .current)?.section.stats ?? [], 0),
+            "未確認|取得中|"
+        )
+
+        // Case D (S2): Organization switch observed via Desktop while CLI usage fails clears previous org's
+        // OAuth tickets/timestamp without bypassing OAuth cooldown.
+        let cliFails = FailToggle()
+        let s2Calls = GrantCallLog()
+        let s2Desktop = DesktopStub()
+        s2Desktop.set(ClaudeDesktopResetCache.Reading(outcome: .loaded([]), observedAt: t0.addingTimeInterval(-60), organization: org1))
+        let usageS2 = ClaudeCLIUsage(
+            runner: { args, env in
+                if cliFails.enabled { return .init(terminationStatus: 1, stdout: Data(), stderr: Data("err".utf8)) }
+                return await CLIStub().run(args, env)
+            },
+            grantsClient: tokenClient { req in s2Calls.record(req); return (fableBody, 200, nil) },
+            desktopResets: { _, _ in s2Desktop.current }
+        )
+        await usageS2.refreshNow([account], timeZone: .current, now: { t0 })
+        XCTAssertEqual(s2Calls.count, 1)
+        XCTAssertTrue(ClaudeDesktopResetCacheTests.card(usageS2.cachedSection(accounts: [account], now: t0, timeZone: .current)?.section.stats ?? [], 0).hasPrefix("利用可能 1件|"))
+        cliFails.enabled = true
+        s2Desktop.set(ClaudeDesktopResetCache.Reading(outcome: .loaded([]), observedAt: t0.addingTimeInterval(-30), organization: org2))
+        await usageS2.refreshNow([account], timeZone: .current, now: { t0.addingTimeInterval(120) })
+        XCTAssertEqual(s2Calls.count, 1, "OAuth cooldown preserved across organization switch")
+        XCTAssertEqual(
+            ClaudeDesktopResetCacheTests.card(usageS2.cachedSection(accounts: [account], now: t0.addingTimeInterval(120), timeZone: .current)?.section.stats ?? [], 0),
+            "利用可能 0件|Claude Desktop・08:59 JST 確認|"
+        )
+
+        // Case E (S3): Retained held tickets keep returning a display section even if CLI usage cache expires
+        // (e.g. after Mac sleep), while keeping accountInventoryComplete false and window fallback disabled.
+        let s3Seq = SequencedResponses([(fableBody, 200, nil), (Data(), 429, nil)])
+        let usageS3 = ClaudeCLIUsage(
+            runner: { await CLIStub().run($0, $1) },
+            maxCacheAge: 600,
+            grantsClient: tokenClient { _ in await s3Seq.next() }
+        )
+        await usageS3.refreshNow([account], timeZone: .current, now: { t0 })
+        await usageS3.refreshNow([account], timeZone: .current, now: { t0.addingTimeInterval(901) })
+        let afterSleep = try XCTUnwrap(usageS3.cachedSection(accounts: [account], now: t0.addingTimeInterval(2000), timeZone: .current)?.section)
+        XCTAssertEqual(afterSleep.accountInventoryComplete, false)
+        XCTAssertFalse(afterSleep.allowsAccountWindowFallback)
+        XCTAssertTrue(ClaudeDesktopResetCacheTests.card(afterSleep.stats, 0).hasPrefix("利用可能 1件|前回 09:00 JST 確認・取得制限中"))
+
+        // Case F (S7): Organization switch to a new org with NO Desktop cache while CLI usage fails
+        // still clears the previous org's OAuth tickets and preserves OAuth cooldown.
+        let s7CliFails = FailToggle()
+        let s7Calls = GrantCallLog()
+        let s7Org = OrgStub(org1)
+        let usageS7 = ClaudeCLIUsage(
+            runner: { args, env in
+                if s7CliFails.enabled { return .init(terminationStatus: 1, stdout: Data(), stderr: Data("err".utf8)) }
+                return await CLIStub().run(args, env)
+            },
+            grantsClient: tokenClient { req in s7Calls.record(req); return (fableBody, 200, nil) },
+            desktopResets: { _, _ in nil },
+            organizationProbe: { _ in s7Org.current }
+        )
+        await usageS7.refreshNow([account], timeZone: .current, now: { t0 })
+        XCTAssertEqual(s7Calls.count, 1)
+        XCTAssertTrue(ClaudeDesktopResetCacheTests.card(usageS7.cachedSection(accounts: [account], now: t0, timeZone: .current)?.section.stats ?? [], 0).hasPrefix("利用可能 1件|"))
+        s7CliFails.enabled = true
+        s7Org.set(org2)
+        await usageS7.refreshNow([account], timeZone: .current, now: { t0.addingTimeInterval(120) })
+        XCTAssertEqual(s7Calls.count, 1, "OAuth cooldown preserved when switching to org without Desktop cache")
+        XCTAssertEqual(
+            ClaudeDesktopResetCacheTests.card(usageS7.cachedSection(accounts: [account], now: t0.addingTimeInterval(120), timeZone: .current)?.section.stats ?? [], 0),
+            "未確認|取得中|"
+        )
+    }
+
+    func testClaudePanelRowCarriesKindLabelsNoExpiryAndNotUsableNowTickets() throws {
+        let dec2026 = try XCTUnwrap(ISO8601DateFormatter().date(from: "2026-12-09T02:30:00Z"))
+        let grants = [
+            ClaudeResetGrant(kind: .fable, resetsLeft: 1,
+                             endsAt: ISO8601DateFormatter().date(from: "2027-03-09T07:59:00Z"),
+                             paused: false, usableNow: true),
+            ClaudeResetGrant(kind: .full, resetsLeft: 1,
+                             endsAt: ISO8601DateFormatter().date(from: "2027-04-01T00:00:00Z"),
+                             paused: false, usableNow: false),
+            ClaudeResetGrant(kind: .session, resetsLeft: 1, endsAt: nil, paused: false, usableNow: true)
+        ]
+        let stats = ClaudeResetGrantsClient.stats(for: .loaded(grants), accountIndex: 0,
+                                                  now: dec2026, calendar: tokyoCalendar())
+        let section = ProviderSection(provider: .claude, windows: [], stats: stats, failureText: nil)
+        let row = try XCTUnwrap(ServiceRowModel.rows(for: section).first)
+        XCTAssertEqual(row.ticketCount, 3)
+        XCTAssertEqual(row.ticketItems.count, 3)
+        XCTAssertEqual(row.ticketItems.map(\.title), ["Fableリセット", "完全リセット", "5時間リセット"])
+        XCTAssertEqual(row.ticketItems.map(\.usableNow), [true, false, true])
+        XCTAssertNotNil(row.ticketItems[0].expiresAt)
+        XCTAssertNotNil(row.ticketItems[1].expiresAt)
+        XCTAssertNil(row.ticketItems[2].expiresAt)
+    }
+}
+
+private final class CardCapture: @unchecked Sendable {
+    private let lock = NSLock()
+    private var values: [String] = []
+    func record(_ value: String) { lock.lock(); values.append(value); lock.unlock() }
+    var last: String? { lock.lock(); defer { lock.unlock() }; return values.last }
+}
+
+private final class FailToggle: @unchecked Sendable {
+    private let lock = NSLock()
+    private var value = false
+    var enabled: Bool {
+        get { lock.lock(); defer { lock.unlock() }; return value }
+        set { lock.lock(); value = newValue; lock.unlock() }
+    }
+}
+
+private final class OrgStub: @unchecked Sendable {
+    private let lock = NSLock()
+    private var org: String?
+    init(_ initial: String?) { self.org = initial }
+    var current: String? { lock.lock(); defer { lock.unlock() }; return org }
+    func set(_ value: String?) { lock.lock(); org = value; lock.unlock() }
+}
+
+private actor SequencedResponses {
+    private let responses: [(Data, Int, String?)]
+    private var index = 0
+    var calls: Int { index }
+
+    init(_ responses: [(Data, Int, String?)]) { self.responses = responses }
+
+    func next() -> (Data, Int, String?) {
+        let value = responses[min(index, responses.count - 1)]
+        index += 1
+        return value
+    }
+}
+
+private final class DesktopStub: @unchecked Sendable {
+    private let lock = NSLock()
+    private var reading: ClaudeDesktopResetCache.Reading?
+    var current: ClaudeDesktopResetCache.Reading? {
+        lock.lock(); defer { lock.unlock() }; return reading
+    }
+    func set(_ value: ClaudeDesktopResetCache.Reading?) {
+        lock.lock(); reading = value; lock.unlock()
+    }
 }
 
 final class ClaudeGrantsLiveTests: XCTestCase {

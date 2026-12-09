@@ -69,6 +69,7 @@ struct ClaudeResetGrant: Equatable, Sendable {
         case weekly
         case full
         case fable
+        case custom(String)
         case unknown
     }
 
@@ -191,44 +192,98 @@ struct ClaudeResetGrantsClient: Sendable {
         return .loaded(grants)
     }
 
+    private static func optionalValue(_ value: Any?) -> Any? {
+        guard let value, !(value is NSNull) else { return nil }
+        return value
+    }
+
     private static func grant(from object: [String: Any]) -> ClaudeResetGrant? {
+        let rawType = optionalValue(object["type"])
+        let rawLabel = optionalValue(object["label"])
+        let rawClears = optionalValue(object["clears"])
+        let rawPaused = optionalValue(object["paused"])
+        let rawUsableNow = optionalValue(object["usable_now"])
         guard let resetsLeft = integer(object["resets_left"]),
-              object["type"] == nil || object["type"] is String,
-              object["label"] == nil || object["label"] is String,
-              object["clears"] == nil || object["clears"] is [String],
-              object["paused"] == nil || boolean(object["paused"]) != nil,
-              object["usable_now"] == nil || boolean(object["usable_now"]) != nil else { return nil }
+              rawType == nil || rawType is String,
+              rawLabel == nil || rawLabel is String,
+              rawClears == nil || rawClears is [String],
+              rawPaused == nil || boolean(rawPaused) != nil,
+              rawUsableNow == nil || boolean(rawUsableNow) != nil else { return nil }
         var endsAt: Date?
-        if let rawEnd = object["ends_at"], !(rawEnd is NSNull) {
+        if let rawEnd = optionalValue(object["ends_at"]) {
             guard let text = rawEnd as? String, let date = timestamp(text) else { return nil }
             endsAt = date
         }
-        let kind: ClaudeResetGrant.Kind
-        switch object["type"] as? String {
-        case "session": kind = .session
-        case "weekly": kind = .weekly
-        case "full":
-            // Raw type "full" describes both Fable-only and complete resets.
-            // Prefer the grant's label and scope; never classify based on the expiry.
-            let label = (object["label"] as? String ?? "").lowercased()
-            let clears = object["clears"] as? [String] ?? []
-            if label.contains("fable") {
-                kind = clears.contains("seven_day") ? .unknown : .fable
-            } else if label.contains("full limit reset") || clears.contains("seven_day") {
-                kind = .full
-            } else {
-                kind = .unknown
-            }
-        default: kind = .unknown
-        }
-        let paused = boolean(object["paused"]) ?? false
+        let kind = classifyKind(
+            type: rawType as? String,
+            label: rawLabel as? String,
+            clears: rawClears as? [String] ?? []
+        )
+        let paused = boolean(rawPaused) ?? false
         return ClaudeResetGrant(
             kind: kind,
             resetsLeft: resetsLeft,
             endsAt: endsAt,
             paused: paused,
-            usableNow: boolean(object["usable_now"]) ?? !paused
+            usableNow: boolean(rawUsableNow) ?? !paused
         )
+    }
+
+    private static func classifyKind(type: String?, label: String?, clears: [String]) -> ClaudeResetGrant.Kind {
+        switch type?.lowercased() {
+        case "session", "five_hour", "5h":
+            return .session
+        case "weekly", "seven_day", "7d":
+            return .weekly
+        case "fable":
+            return clears.contains("seven_day") ? .unknown : .fable
+        case "full":
+            // Raw type "full" describes both Fable-only and complete resets.
+            // Prefer the grant's label and scope; never classify based on the expiry.
+            let lower = (label ?? "").lowercased()
+            if lower.contains("fable") {
+                return clears.contains("seven_day") ? .unknown : .fable
+            }
+            if lower.contains("full limit reset") || clears.contains("seven_day") {
+                return .full
+            }
+            if let named = namedResetKind(label: label) {
+                return .custom(named)
+            }
+            return .unknown
+        default:
+            let lower = (label ?? "").lowercased()
+            if lower.contains("fable") {
+                return clears.contains("seven_day") ? .unknown : .fable
+            }
+            if let named = namedResetKind(label: label) {
+                return .custom(named)
+            }
+            return .unknown
+        }
+    }
+
+    private static let genericResetWords: Set<String> = [
+        "free", "full", "limit", "session", "weekly", "daily", "monthly",
+        "extra", "bonus", "one", "new", "model", "launch", "usage", "plan",
+        "account", "quota", "reset", "resets", "rate", "window", "standard",
+        "pro", "max", "team", "enterprise", "claude", "fable"
+    ]
+
+    private static let namedResetRegex = try? NSRegularExpression(
+        pattern: #"(?:^|[^A-Za-z0-9])one\s+([A-Za-z][A-Za-z0-9._-]{1,23})\s+(?:limit\s+)?reset(?:[^A-Za-z0-9]|$)"#,
+        options: [.caseInsensitive]
+    )
+
+    /// Extracts an explicit model/feature name from grant labels like
+    /// "New model launch: one Nova reset for Max" without passing arbitrary text into UI.
+    private static func namedResetKind(label: String?) -> String? {
+        guard let label, !label.isEmpty, let regex = namedResetRegex,
+              let match = regex.firstMatch(in: label, range: NSRange(label.startIndex..., in: label)),
+              let range = Range(match.range(at: 1), in: label) else { return nil }
+        let token = String(label[range])
+        guard !genericResetWords.contains(token.lowercased()) else { return nil }
+        return "\(token)リセット"
     }
 
     private static func integer(_ value: Any?) -> Int? {
@@ -243,14 +298,32 @@ struct ClaudeResetGrantsClient: Sendable {
         return number.boolValue
     }
 
+    private static let timestampRegex = try? NSRegularExpression(
+        pattern: #"^(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2})(?:\.(\d+))?(Z|[+-]\d{2}:?\d{2})$"#
+    )
+
     private static func timestamp(_ raw: String) -> Date? {
-        guard raw.range(of: #"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(\.\d+)?(Z|[+-]\d{2}:\d{2})$"#, options: .regularExpression) != nil else { return nil }
+        guard let regex = timestampRegex,
+              let match = regex.firstMatch(in: raw, range: NSRange(raw.startIndex..., in: raw)),
+              let baseRange = Range(match.range(at: 1), in: raw),
+              let zoneRange = Range(match.range(at: 3), in: raw) else { return nil }
+        let base = String(raw[baseRange])
+        var zone = String(raw[zoneRange])
+        if zone != "Z", !zone.contains(":"), zone.count == 5 {
+            zone.insert(":", at: zone.index(zone.startIndex, offsetBy: 3))
+        }
         let formatter = DateFormatter()
         formatter.locale = Locale(identifier: "en_US_POSIX")
         formatter.calendar = Calendar(identifier: .gregorian)
         formatter.isLenient = false
-        formatter.dateFormat = raw.contains(".") ? "yyyy-MM-dd'T'HH:mm:ss.SSSSSSSSSXXXXX" : "yyyy-MM-dd'T'HH:mm:ssXXXXX"
-        return formatter.date(from: raw)
+        if let fracRange = Range(match.range(at: 2), in: raw) {
+            let frac = String(raw[fracRange])
+            let millis = String((frac + "000").prefix(3))
+            formatter.dateFormat = "yyyy-MM-dd'T'HH:mm:ss.SSSXXXXX"
+            return formatter.date(from: "\(base).\(millis)\(zone)")
+        }
+        formatter.dateFormat = "yyyy-MM-dd'T'HH:mm:ssXXXXX"
+        return formatter.date(from: "\(base)\(zone)")
     }
 
     static func retryInterval(_ raw: String?, now: Date) -> TimeInterval {
@@ -278,16 +351,29 @@ struct ClaudeResetGrantsClient: Sendable {
     /// Always returns the ticket section for one account: a count only when it is really known
     /// (held tickets, an eligible empty answer, or a fresh Desktop negative), otherwise 未確認 with
     /// the reason. `outcome` nil = nothing fetched yet. `desktopObservedAt` = the outcome is a
-    /// Claude Desktop cache observation. `retryAt` = when the next OAuth attempt may run.
+    /// Claude Desktop cache observation. `oauthObservedAt` + `staleFailure` = retained held tickets
+    /// from the latest eligible OAuth response while a later fetch hit a transient failure (e.g. 429).
+    /// `retryAt` = when the next OAuth attempt may run.
     static func stats(for outcome: ClaudeResetGrantsOutcome?, accountIndex: Int, now: Date,
-                      calendar: Calendar, desktopObservedAt: Date? = nil, retryAt: Date? = nil) -> [ProviderStat] {
+                      calendar: Calendar, desktopObservedAt: Date? = nil, retryAt: Date? = nil,
+                      oauthObservedAt: Date? = nil, staleFailure: ClaudeResetGrantsOutcome? = nil) -> [ProviderStat] {
         func stat(_ title: String, _ value: String) -> ProviderStat {
             ProviderStat(title: title, valueText: value, accountIndex: accountIndex)
         }
         func time(_ date: Date) -> String { "\(UsageDurationFormat.timestamp(date, now: now, calendar: calendar)) JST" }
         func unknown(_ reason: String) -> [ProviderStat] { [stat(countStat, unknownCount), stat(noteStat, reason)] }
-        let source = desktopObservedAt.map { "Claude Desktop・\(time($0)) 確認" }
         let retry = retryAt.flatMap { $0 > now ? "・\(time($0)) 以降に再取得" : nil } ?? ""
+        let source: String? = desktopObservedAt.map { "Claude Desktop・\(time($0)) 確認" }
+            ?? oauthObservedAt.map { observed in
+                switch staleFailure {
+                case .rateLimited, .httpFailure(429):
+                    "前回 \(time(observed)) 確認・取得制限中" + retry
+                case .loginExpired:
+                    "前回 \(time(observed)) 確認・ログイン更新待ち"
+                default:
+                    "前回 \(time(observed)) 確認・再取得待ち"
+                }
+            }
         switch outcome {
         case .loaded(let grants):
             guard grants.count <= maximumTickets,
@@ -312,7 +398,7 @@ struct ClaudeResetGrantsClient: Sendable {
             let formatter = ISO8601DateFormatter()
             stats += tickets.compactMap { $0.endsAt.map { stat(expiryStat, formatter.string(from: $0)) } }
             return stats
-        case .notOffered where source != nil:
+        case .notOffered where desktopObservedAt != nil:
             // Only a fresh Desktop answer reaches here (ClaudeCLIUsage drops stale negatives).
             return [stat(countStat, "0"), stat(noteStat, source!)]
         case .notOffered:
@@ -340,12 +426,37 @@ struct ClaudeResetGrantsClient: Sendable {
 
     static let notUsableNowStatus = "今は使用不可"
 
-    private static func kindLabel(_ kind: ClaudeResetGrant.Kind) -> String? {
+    struct ParsedTicketStat: Equatable, Sendable {
+        let kind: String?
+        let hasExpiry: Bool
+        let usableNow: Bool
+    }
+
+    /// Parses a `ticketStat` line formatted by `stats(...)` back into display fields for the main panel.
+    static func parseTicketStat(_ text: String) -> ParsedTicketStat {
+        var remaining = text
+        let unavailableSuffix = "・\(notUsableNowStatus)"
+        let usableNow = !remaining.hasSuffix(unavailableSuffix)
+        if !usableNow {
+            remaining.removeLast(unavailableSuffix.count)
+        }
+        var kind: String?
+        if remaining.hasSuffix("）"), let open = remaining.lastIndex(of: "（") {
+            let inside = String(remaining[remaining.index(after: open)..<remaining.index(before: remaining.endIndex)])
+            if !inside.isEmpty { kind = inside }
+            remaining = String(remaining[..<open])
+        }
+        let hasExpiry = !remaining.hasPrefix("期限なし")
+        return ParsedTicketStat(kind: kind, hasExpiry: hasExpiry, usableNow: usableNow)
+    }
+
+    static func kindLabel(_ kind: ClaudeResetGrant.Kind) -> String? {
         switch kind {
         case .session: "5時間リセット"
         case .weekly: "週リセット"
         case .fable: "Fableリセット"
         case .full: "完全リセット"
+        case .custom(let label): label
         case .unknown: nil
         }
     }

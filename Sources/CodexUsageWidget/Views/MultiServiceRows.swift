@@ -11,11 +11,19 @@ struct ServiceRowModel: Identifiable {
     var chips: [String] = []
     /// Masked account label when the service reports one (shown only if enabled).
     var account: String?
+    struct PanelTicket: Equatable {
+        var title: String?
+        var expiresAt: Date?
+        var usableNow = true
+    }
+
     var tickets: [String] = []
     var ticketCount: Int?
     var ticketExpiries: [Date] = []
-    /// Ticket type per expiry (Z.ai, e.g. 5時間リセット), same order as ticketExpiries; empty when unknown.
+    /// Ticket type per expiry (Z.ai / Claude, e.g. 5時間リセット / Fableリセット), same order as ticketExpiries; empty when unknown.
     var ticketTitles: [String] = []
+    /// Structured per-ticket rows for the panel (supports no-expiry and not-usable-now Claude tickets).
+    var ticketItems: [PanelTicket] = []
     /// Same quota lock as the tab ring (CollapsedUsageBar.quotaBlock); nil = not rate-limited.
     var block: ClaudeBlock?
     var isBlocked: Bool { block?.isActive(at: Date()) == true }
@@ -244,6 +252,23 @@ struct ServiceRowModel: Identifiable {
                 rows[0].notes.append("\(stat.title): \(stat.valueText)")
             }
         }
+        // Claude tickets carry kind, optional expiry, and usableNow in Reset ticket + Reset ticket expiry stats.
+        if provider == .claude, !rows[0].tickets.isEmpty {
+            var expiryIndex = 0
+            var items: [PanelTicket] = []
+            for text in rows[0].tickets {
+                let parsed = ClaudeResetGrantsClient.parseTicketStat(text)
+                let expiry: Date?
+                if parsed.hasExpiry, expiryIndex < rows[0].ticketExpiries.count {
+                    expiry = rows[0].ticketExpiries[expiryIndex]
+                    expiryIndex += 1
+                } else {
+                    expiry = nil
+                }
+                items.append(PanelTicket(title: parsed.kind, expiresAt: expiry, usableNow: parsed.usableNow))
+            }
+            rows[0].ticketItems = items
+        }
         // Z.ai tickets carry real expiries: list usable ones vertically like Codex.
         if rows[0].ticketExpiries.isEmpty, case let .loaded(tickets)? = section.zaiResetTickets {
             let now = Date()
@@ -251,7 +276,7 @@ struct ServiceRowModel: Identifiable {
             rows[0].ticketExpiries = usable.map(\.expiresAt)
             rows[0].ticketTitles = usable.map(\.title)
         }
-        if rows[0].ticketTitles.isEmpty { rows[0].ticketExpiries.sort() }
+        if rows[0].ticketTitles.isEmpty && rows[0].ticketItems.isEmpty { rows[0].ticketExpiries.sort() }
         rows[0].failureText = section.failureText
             ?? (provider == .claude && section.accounts.count == 1 ? section.accounts[0].failureText : nil)
         if section.isStale || (section.accounts.count == 1 && section.accounts[0].isStale) {
@@ -469,7 +494,11 @@ struct ServiceRowView: View {
                     Text(message).font(.system(size: 11)).foregroundStyle(.secondary)
                         .fixedSize(horizontal: false, vertical: true)
                 }
-                if !row.ticketExpiries.isEmpty {
+                if !row.ticketItems.isEmpty {
+                    TicketList(items: row.ticketItems)
+                        .padding(.top, 4)
+                        .help(row.tickets.joined(separator: "\n"))
+                } else if !row.ticketExpiries.isEmpty {
                     TicketList(expiries: row.ticketExpiries, titles: row.ticketTitles)
                         .padding(.top, 4)
                         .help(row.tickets.joined(separator: "\n"))
@@ -554,13 +583,25 @@ struct ServiceRowView: View {
 
 /// One calm rounded row per usable reset ticket: 「リセット 1」 … 「10/23 05:56 · あと2日」 (JST, sorted).
 struct TicketList: View {
-    let expiries: [Date]
-    var titles: [String] = []
-    /// Row label: the ticket type when known (Z.ai), else 「リセット N」.
+    let items: [ServiceRowModel.PanelTicket]
+    /// Row label: the ticket type when known (Z.ai / Claude), else 「リセット N」.
     static func label(index: Int, titles: [String]) -> String {
         index < titles.count && !titles[index].isEmpty ? titles[index] : "リセット \(index + 1)"
     }
     var now: Date = Date()
+
+    init(items: [ServiceRowModel.PanelTicket], now: Date = Date()) {
+        self.items = items
+        self.now = now
+    }
+
+    init(expiries: [Date], titles: [String] = [], now: Date = Date()) {
+        self.items = expiries.enumerated().map { index, date in
+            let title = index < titles.count && !titles[index].isEmpty ? titles[index] : nil
+            return ServiceRowModel.PanelTicket(title: title, expiresAt: date, usableNow: true)
+        }
+        self.now = now
+    }
 
     static func relative(_ date: Date, now: Date) -> String {
         let seconds = date.timeIntervalSince(now)
@@ -570,23 +611,36 @@ struct TicketList: View {
         return "あと\(Int(seconds / 86_400))日"
     }
 
-    static func stamp(_ date: Date) -> String {
+    static func stamp(_ date: Date, now: Date = Date(), calendar: Calendar = RingResetFormat.tokyoCalendar) -> String {
         let f = DateFormatter()
         f.locale = Locale(identifier: "en_US_POSIX")
-        f.timeZone = .current
-        f.dateFormat = "MM/dd HH:mm"
+        f.timeZone = calendar.timeZone
+        f.dateFormat = calendar.component(.year, from: date) != calendar.component(.year, from: now)
+            ? "yyyy/MM/dd HH:mm" : "MM/dd HH:mm"
         return f.string(from: date)
     }
 
     var body: some View {
         VStack(spacing: 4) {
-            ForEach(Array(expiries.enumerated()), id: \.offset) { index, date in
+            ForEach(Array(items.enumerated()), id: \.offset) { index, item in
+                let labelText = (item.title?.isEmpty == false ? item.title! : "リセット \(index + 1)")
                 HStack(spacing: 6) {
-                    Text(Self.label(index: index, titles: titles)).foregroundStyle(.secondary).lineLimit(1)
+                    Text(labelText).foregroundStyle(.secondary).lineLimit(1)
                     Spacer(minLength: 8)
-                    Text(Self.stamp(date)).foregroundStyle(.secondary).monospacedDigit()
-                    Text("·").foregroundStyle(.tertiary)
-                    Text(Self.relative(date, now: now)).fontWeight(.semibold).foregroundStyle(.primary).monospacedDigit()
+                    if let date = item.expiresAt {
+                        Text(Self.stamp(date, now: now)).foregroundStyle(.secondary).monospacedDigit()
+                        Text("·").foregroundStyle(.tertiary)
+                        Text(Self.relative(date, now: now))
+                            .fontWeight(item.usableNow ? .semibold : .regular)
+                            .foregroundStyle(item.usableNow ? Color.primary : Color.secondary)
+                            .monospacedDigit()
+                    } else {
+                        Text("期限なし").foregroundStyle(.secondary)
+                    }
+                    if !item.usableNow {
+                        Text("·").foregroundStyle(.tertiary)
+                        Text(ClaudeResetGrantsClient.notUsableNowStatus).foregroundStyle(.secondary)
+                    }
                 }
                 .font(.system(size: 11.5))
                 .padding(.horizontal, 10).padding(.vertical, 5)

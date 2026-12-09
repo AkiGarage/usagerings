@@ -108,6 +108,8 @@ final class ClaudeCLIUsage: Sendable {
     typealias LoginProbe = @Sendable (_ configDir: String?) async -> LoginCheck
     /// Reset grants cached by Claude Desktop for the organization of this config dir, or nil.
     typealias DesktopResets = @Sendable (_ configDir: String?, _ now: Date) -> ClaudeDesktopResetCache.Reading?
+    /// Current organization UUID recorded in this config dir's local state file, independent of Desktop cache.
+    typealias OrganizationProbe = @Sendable (_ configDir: String?) -> String?
     /// Latest local session transcript modification date for this config dir, or nil (local-only, zero API calls).
     typealias ActivityProbe = @Sendable (_ configDir: String?, _ now: Date) -> Date?
 
@@ -117,6 +119,8 @@ final class ClaudeCLIUsage: Sendable {
         var attemptedAt: Date?
         /// Identity CodexBar reported for this folder (salted digest only).
         var sourceID: AccountID?
+        /// Last verified organization UUID for this folder (in memory only, never logged).
+        var organizationID: String?
         var maskedEmail: String?
         var failureReason: UsageFailureReason?
         var failureMessage: String?
@@ -124,6 +128,11 @@ final class ClaudeCLIUsage: Sendable {
         /// When OAuth last gave an eligible answer (`.loaded`, empty included) for this login. Kept
         /// across later 429/transport failures, so Desktop tickets older than it stay superseded.
         var oauthLoadedAt: Date?
+        /// Latest eligible OAuth grants for this login; retained across transient failures (429,
+        /// transport, 5xx, expired access token) so held tickets do not vanish while rate-limited.
+        var lastLoadedOAuthGrants: (grants: [ClaudeResetGrant], loadedAt: Date)?
+        /// Consecutive HTTP 429 responses on OAuth reset-grants probes for this account.
+        var grantsRateLimitStreak = 0
         /// Grants Claude Desktop cached for this login's organization; replaced (never kept) each cycle.
         var desktopResets: ClaudeDesktopResetCache.Reading?
         /// Newest Desktop observation adopted for this folder's organization. A later read for the
@@ -157,10 +166,14 @@ final class ClaudeCLIUsage: Sendable {
     private let failureLog: FetchFailureLog?
     private let grantsClient: ClaudeResetGrantsClient?
     private let desktopResets: DesktopResets?
+    private let organizationProbe: OrganizationProbe?
     private let activityProbe: ActivityProbe?
     private let state = OSAllocatedUnfairLock(initialState: State())
 
     static let grantsRefreshInterval: TimeInterval = 900
+    static let grantsMaxBackoff: TimeInterval = 3600
+    /// How long held OAuth tickets stay visible across transient 429/transport failures.
+    static let oauthGrantsRetentionAge: TimeInterval = 24 * 60 * 60
     static let activityWindow: TimeInterval = 300
     static let defaultActiveInterval: TimeInterval = 75
     static let defaultIdleInterval: TimeInterval = 180
@@ -169,13 +182,14 @@ final class ClaudeCLIUsage: Sendable {
 
     init(runner: @escaping Runner, refreshInterval: TimeInterval = 120, maxCacheAge: TimeInterval = 600,
          failureLog: FetchFailureLog? = nil, grantsClient: ClaudeResetGrantsClient? = nil,
-         desktopResets: DesktopResets? = nil, loginProbe: LoginProbe? = nil,
-         activityProbe: ActivityProbe? = nil,
+         desktopResets: DesktopResets? = nil, organizationProbe: OrganizationProbe? = nil,
+         loginProbe: LoginProbe? = nil, activityProbe: ActivityProbe? = nil,
          activeRefreshInterval: TimeInterval = ClaudeCLIUsage.defaultActiveInterval,
          idleRefreshInterval: TimeInterval = ClaudeCLIUsage.defaultIdleInterval) {
         self.runner = runner
         self.loginProbe = loginProbe
         self.desktopResets = desktopResets
+        self.organizationProbe = organizationProbe
         self.activityProbe = activityProbe
         self.refreshInterval = refreshInterval
         self.activeRefreshInterval = activeRefreshInterval
@@ -212,7 +226,7 @@ final class ClaudeCLIUsage: Sendable {
                                               environment: env)
                 .run(arguments)
         }, failureLog: .live(), grantsClient: .live(), desktopResets: liveDesktopResets,
-           loginProbe: liveLoginCheck, activityProbe: liveRecentActivity)
+           organizationProbe: liveOrganization, loginProbe: liveLoginCheck, activityProbe: liveRecentActivity)
     }
 
     /// Bounded local-only check: newest `.jsonl` modification timestamp in this profile's
@@ -323,6 +337,10 @@ final class ClaudeCLIUsage: Sendable {
         if !status.loggedIn, result.terminationStatus == 1 { return .loggedOut }
         if status.loggedIn, result.terminationStatus == 0, status.authMethod == "claude.ai" { return .loggedIn }
         return .unverified
+    }
+
+    static let liveOrganization: OrganizationProbe = { configDir in
+        ClaudeDesktopResetCache.organization(configDir: configDir)
     }
 
     static let liveDesktopResets: DesktopResets = { configDir, now in
@@ -523,6 +541,8 @@ final class ClaudeCLIUsage: Sendable {
                 if let parsedValue {
                     if entry.sourceID != reportedValue {
                         entry.grants = nil
+                        entry.lastLoadedOAuthGrants = nil
+                        entry.grantsRateLimitStreak = 0
                         // Missing identity is not evidence of a new owner for older Desktop data.
                         if entry.sourceID != nil, reportedValue != nil { entry.oauthLoadedAt = nil }
                     }
@@ -551,12 +571,15 @@ final class ClaudeCLIUsage: Sendable {
                         entry.sourceID = nil
                         entry.maskedEmail = nil
                         entry.grants = nil
+                        entry.lastLoadedOAuthGrants = nil
+                        entry.grantsRateLimitStreak = 0
                         entry.desktopResets = nil
                         entry.rateLimitStreak = 0
                         entry.rateLimitedUntil = nil
                         if failureValue.reason == .logout {
                             entry.oauthLoadedAt = nil
                             entry.desktopHighWater = nil
+                            entry.organizationID = nil
                         }
                     }
                 }
@@ -564,29 +587,50 @@ final class ClaudeCLIUsage: Sendable {
                 return true
             }
             guard current else { return }
-            notifyChange()
-            guard !profileUnavailable else { continue }
-            if let desktopResets {
-                // Local and bounded (at most two cache files), so read every cycle. The result
-                // replaces the last one, nil included: a vanished entry must not leave old tickets up.
-                let reading = desktopResets(account.configDir, now())
+            if profileUnavailable {
+                notifyChange()
+                continue
+            }
+            if organizationProbe != nil || desktopResets != nil {
+                // Local and bounded (state file + at most two cache files), so read every cycle.
+                // Organization changes are detected even when the new org has no Desktop cache yet.
+                let detectedOrg = organizationProbe?(account.configDir)
+                let reading = desktopResets?(account.configDir, now())
                 let stored = state.withLock { s -> Bool in
                     guard s.generation == generation else { return false }
                     var entry = s.entries[Self.key(account)] ?? Entry()
-                    let floor = reading.flatMap { reading in
-                        entry.desktopHighWater.flatMap { $0.organization == reading.organization ? $0.at : nil }
-                    } ?? .distantPast
-                    if let reading, reading.observedAt >= floor {
-                        entry.desktopResets = reading
-                        entry.desktopHighWater = (reading.organization, reading.observedAt)
-                    } else {
-                        entry.desktopResets = nil
+                    if let currentOrg = detectedOrg ?? reading?.organization {
+                        let previousOrg = entry.organizationID ?? entry.desktopHighWater?.organization
+                        if let previousOrg, previousOrg != currentOrg {
+                            entry.grants = nil
+                            entry.lastLoadedOAuthGrants = nil
+                            entry.oauthLoadedAt = nil
+                            entry.grantsRateLimitStreak = 0
+                            entry.desktopResets = nil
+                            entry.desktopHighWater = nil
+                        }
+                        entry.organizationID = currentOrg
+                    }
+                    if desktopResets != nil {
+                        let matchedReading = reading.flatMap { r in
+                            detectedOrg == nil || r.organization == detectedOrg ? r : nil
+                        }
+                        let floor = matchedReading.flatMap { r in
+                            entry.desktopHighWater.flatMap { $0.organization == r.organization ? $0.at : nil }
+                        } ?? .distantPast
+                        if let matchedReading, matchedReading.observedAt >= floor {
+                            entry.desktopResets = matchedReading
+                            entry.desktopHighWater = (matchedReading.organization, matchedReading.observedAt)
+                        } else {
+                            entry.desktopResets = nil
+                        }
                     }
                     s.entries[Self.key(account)] = entry
                     return true
                 }
                 guard stored else { return }
             }
+            notifyChange()
             guard let grantsClient else { continue }
             let grantsStarted = now()
             let grantsDue = state.withLock { s -> Bool in
@@ -599,16 +643,36 @@ final class ClaudeCLIUsage: Sendable {
             guard grantsDue else { continue }
             let grants = await grantsClient.fetch(configDir: account.configDir)
             let grantsStored = state.withLock { s -> Bool in
+                let key = Self.key(account)
+                let currentEntry = s.generation == generation ? (s.entries[key] ?? Entry()) : nil
                 if case .rateLimited(let retryAfter) = grants {
-                    let key = Self.key(account)
-                    let deadline = now().addingTimeInterval(retryAfter)
+                    let streak = (currentEntry?.grantsRateLimitStreak ?? 0) + 1
+                    let backoff = min(Self.grantsMaxBackoff,
+                                      Self.grantsRefreshInterval * pow(2.0, Double(max(0, streak - 1))))
+                    let deadline = now().addingTimeInterval(max(retryAfter, backoff))
                     s.grantsRetryAt[key] = max(s.grantsRetryAt[key] ?? .distantPast, deadline)
                 }
                 guard s.generation == generation else { return false }
-                var entry = s.entries[Self.key(account)] ?? Entry()
+                var entry = currentEntry ?? Entry()
                 entry.grants = grants
-                if case .loaded = grants { entry.oauthLoadedAt = grantsStarted }
-                s.entries[Self.key(account)] = entry
+                switch grants {
+                case .loaded(let loadedGrants):
+                    entry.oauthLoadedAt = grantsStarted
+                    entry.lastLoadedOAuthGrants = (loadedGrants, grantsStarted)
+                    entry.grantsRateLimitStreak = 0
+                case .rateLimited:
+                    entry.grantsRateLimitStreak += 1
+                case .httpFailure(let status) where status == 429:
+                    entry.grantsRateLimitStreak += 1
+                case .httpFailure(let status) where status >= 500:
+                    entry.grantsRateLimitStreak = 0
+                case .transportFailure, .loginExpired:
+                    entry.grantsRateLimitStreak = 0
+                case .unauthorized, .notLoggedIn, .notOffered, .malformed, .httpFailure:
+                    entry.lastLoadedOAuthGrants = nil
+                    entry.grantsRateLimitStreak = 0
+                }
+                s.entries[key] = entry
                 return true
             }
             guard grantsStored else { return }
@@ -627,6 +691,7 @@ final class ClaudeCLIUsage: Sendable {
         var combined = ProviderSection(provider: .claude, windows: [], stats: [], failureText: nil)
         var anyValue = false
         var anyTicketData = false
+        var anyRetainedTicketData = false
         var anyFailure = false
         var anyCached = false
         var maskedEmails: [Int: String] = [:]
@@ -636,12 +701,19 @@ final class ClaudeCLIUsage: Sendable {
             if let retryAt {
                 // Every account gets its own ticket section, 未確認 included, so A never borrows B's.
                 let preferred = preferredGrants(entry, now: now)
-                // Only an actual eligible result (even an explicit zero) can stand alone without
-                // CLI usage. A 429, notOffered, or missing credentials is not ticket data.
-                if let preferred, case .loaded = preferred.0 { anyTicketData = true }
+                // Only an actual fresh eligible result (even an explicit zero) can stand alone without
+                // CLI usage. A 429, notOffered, missing credentials, or stale fallback is not fresh ticket data.
+                if let preferred, case .loaded = preferred.outcome {
+                    if preferred.staleFailure == nil {
+                        anyTicketData = true
+                    } else {
+                        anyRetainedTicketData = true
+                    }
+                }
                 combined.stats += ClaudeResetGrantsClient.stats(
-                    for: preferred?.0, accountIndex: index, now: now, calendar: RingResetFormat.tokyoCalendar,
-                    desktopObservedAt: preferred?.1, retryAt: retryAt[key(account)]
+                    for: preferred?.outcome, accountIndex: index, now: now, calendar: RingResetFormat.tokyoCalendar,
+                    desktopObservedAt: preferred?.desktopObservedAt, retryAt: retryAt[key(account)],
+                    oauthObservedAt: preferred?.oauthObservedAt, staleFailure: preferred?.staleFailure
                 )
             }
             let age = entry?.fetchedAt.map { now.timeIntervalSince($0) } ?? .infinity
@@ -674,7 +746,7 @@ final class ClaudeCLIUsage: Sendable {
             combined.accounts.append(item)
             if let masked = entry?.maskedEmail { maskedEmails[index] = masked }
         }
-        guard anyValue || anyTicketData || anyFailure else { return nil }
+        guard anyValue || anyTicketData || anyRetainedTicketData || anyFailure else { return nil }
         combined.accountInventoryComplete = anyValue || anyTicketData
         if !anyValue && !anyTicketData {
             // Expired CLI readings must stay expired even with account errors to display.
@@ -692,24 +764,67 @@ final class ClaudeCLIUsage: Sendable {
     /// so an older negative is an old observation, not a current zero.
     static let desktopNegativeFreshness: TimeInterval = 30 * 60
 
-    /// Desktop's cached grants win unless the OAuth endpoint itself answered (eligible) more recently
-    /// (today it answers "surface" ineligible, so in practice Desktop is the only real source).
-    /// Held tickets are shown at any age, dated; a Desktop negative only when fresh, otherwise the
-    /// current OAuth outcome (e.g. the rate-limit note) stays. Second element: Desktop observation time.
-    private static func preferredGrants(_ entry: Entry?, now: Date) -> (ClaudeResetGrantsOutcome, Date?)? {
+    private struct PreferredGrants {
+        let outcome: ClaudeResetGrantsOutcome
+        let desktopObservedAt: Date?
+        let oauthObservedAt: Date?
+        let staleFailure: ClaudeResetGrantsOutcome?
+    }
+
+    private static func isTransientGrantsFailure(_ outcome: ClaudeResetGrantsOutcome?) -> Bool {
+        switch outcome {
+        case .rateLimited, .transportFailure, .loginExpired:
+            true
+        case .httpFailure(let status):
+            status == 429 || status >= 500
+        default:
+            false
+        }
+    }
+
+    /// Chooses the best ticket reading for one account:
+    /// 1. A fresh OAuth `.loaded` answer newer than (or without) Desktop cache wins.
+    /// 2. A Claude Desktop reading newer than `oauthLoadedAt` wins when it holds tickets or is a
+    ///    fresh negative (`< desktopNegativeFreshness`).
+    /// 3. Across transient OAuth failures (429 / 5xx / transport / expired access token), held
+    ///    tickets from the last eligible OAuth reading stay visible (dated and bounded by TTL) so
+    ///    rate limits never wipe out valid tickets; an empty previous OAuth answer stays `未確認`
+    ///    and never revives an older Desktop entry.
+    private static func preferredGrants(_ entry: Entry?, now: Date) -> PreferredGrants? {
         guard let entry else { return nil }
-        let oauth = entry.grants.map { ($0, Date?.none) }
-        guard let desktop = entry.desktopResets else { return oauth }
+        let newestDesktopAt = max(entry.desktopResets?.observedAt ?? .distantPast,
+                                  entry.desktopHighWater?.at ?? .distantPast)
+        let oauthFallback: PreferredGrants? = {
+            if isTransientGrantsFailure(entry.grants),
+               let retained = entry.lastLoadedOAuthGrants,
+               retained.loadedAt >= newestDesktopAt,
+               let age = Optional(now.timeIntervalSince(retained.loadedAt)),
+               age >= -60, age < oauthGrantsRetentionAge,
+               !ClaudeResetGrantsClient.heldGrants(retained.grants, now: now).isEmpty {
+                return PreferredGrants(outcome: .loaded(retained.grants), desktopObservedAt: nil,
+                                       oauthObservedAt: retained.loadedAt, staleFailure: entry.grants)
+            }
+            if case .loaded = entry.grants,
+               let loadedAt = entry.oauthLoadedAt, loadedAt < newestDesktopAt {
+                return nil
+            }
+            return entry.grants.map {
+                PreferredGrants(outcome: $0, desktopObservedAt: nil, oauthObservedAt: nil, staleFailure: nil)
+            }
+        }()
+        guard let desktop = entry.desktopResets else { return oauthFallback }
         // Any eligible OAuth answer, empty included, is a newer statement about the same tickets.
         if let loadedAt = entry.oauthLoadedAt, loadedAt > desktop.observedAt {
-            return oauth
+            return oauthFallback
         }
         if case .loaded(let grants) = desktop.outcome,
            !ClaudeResetGrantsClient.heldGrants(grants, now: now).isEmpty {
-            return (desktop.outcome, desktop.observedAt)
+            return PreferredGrants(outcome: desktop.outcome, desktopObservedAt: desktop.observedAt,
+                                   oauthObservedAt: nil, staleFailure: nil)
         }
-        guard now.timeIntervalSince(desktop.observedAt) < desktopNegativeFreshness else { return oauth }
-        return (desktop.outcome, desktop.observedAt)
+        guard now.timeIntervalSince(desktop.observedAt) < desktopNegativeFreshness else { return oauthFallback }
+        return PreferredGrants(outcome: desktop.outcome, desktopObservedAt: desktop.observedAt,
+                               oauthObservedAt: nil, staleFailure: nil)
     }
 
     static func previousValueText(_ fetched: Date, now: Date) -> String {
