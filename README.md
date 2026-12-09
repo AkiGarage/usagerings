@@ -42,6 +42,14 @@ In **Settings → アカウント**, give each account a custom label, clear it,
 
 Claude log profiles do not report a quota-account ID. Their **Claude logs A/B** limit notices remain separate from account rings, labels, visibility, and Primary selection, so response ordering cannot attach a log warning to the wrong account.
 
+## Install from a release
+
+1. Install CodexBar and sign in to the providers you want to see first (see [Providers and requirements](#providers-and-requirements)). UsageRings reads usage through CodexBarCLI.
+2. Download the latest `UsageRings-<version>-developer-id.dmg` from the [Releases page](https://github.com/AkiGarage/usagerings/releases). If no release is listed yet, build from source below.
+3. Open the DMG and drag UsageRings to your Applications folder, then open it.
+
+Requires macOS 14 or later. Release DMGs are signed with a Developer ID and notarized by Apple. This version has no automatic updates; check the Releases page for new versions.
+
 ## Build and install
 
 From the downloaded or cloned source directory:

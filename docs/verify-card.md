@@ -30,8 +30,9 @@ python3 -B script/verify_card.py \
    --demo-hover-ring N` in its own process group. Demo mode reads its isolated
    preferences suite (`com.akigarage.usagerings.demo`,
    `Sources/CodexUsageWidget/App/DemoMode.swift`) and the stable fictional
-   fixture (`UsageRingsDemoFixture.swift`); the installed app under
-   `/Users/ay/Applications/UsageRings.app` is never launched, read, or killed.
+   fixture (`UsageRingsDemoFixture.swift`); any installed copy of
+   UsageRings (for example in `/Applications` or `~/Applications`) is never
+   launched, read, or killed.
 3. Waits up to 60 s for the card (the first launch after a rebuild can exceed 30 s): the card lives in an `NSPanel` at
    `NSWindow.Level.statusBar` (CG layer 25), which `cua-driver list_windows`
    (layer-0 only) never reports, so the script enumerates the process's
@@ -70,6 +71,9 @@ python3 -B script/verify_card.py \
 
 ## Gotchas
 
+- The `cua-driver` binary is looked up in this order: the `CUA_DRIVER`
+  environment variable, then `cua-driver` on `PATH`, then
+  `~/.local/bin/cua-driver`.
 - The `cua-driver` daemon must be running (`cua-driver status`); the CLI
   starts it, and Accessibility permission must be granted. Screen Recording
   permission is only needed for `card.png` (the AX tree proof stands without

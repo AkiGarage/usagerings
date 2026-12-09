@@ -4,14 +4,16 @@
 UsageRings never changes any running session. It only *decides* and
 writes `~/.local/state/usagerings/claude-account-choice.json`
 (`{"order":["b","a"],"selected":"b","reason":"…","decidedAt":…,"expiresAt":…}`, valid 10 min).
-`~/.local/bin/claude-ab` reads that file (if fresh and well-formed) to choose which
-profile (claude-a / claude-b) to try first; otherwise it keeps its old order a → b.
-claude-ab still falls through to the other profile on a real limit error.
+`claude-ab` is an optional external launcher from the author's own setup
+(`~/.local/bin/claude-ab`); it is not shipped with UsageRings. UsageRings only writes the
+choice file. A launcher like it can read the file (if fresh and well-formed) to choose which
+profile (claude-a / claude-b) to try first; otherwise the author's launcher keeps its old order a → b
+and still falls through to the other profile on a real limit error.
 The file is written only when (1) Settings「Claudeの使う順番を自動で決める」is on
 (default on) and (2) both CodexBarCLI Claude accounts are mapped to profiles a/b. Mapping is
 automatic: the masked e-mail in ~/.claude-a/.claude.json and ~/.claude-b/.claude.json
 (oauthAccount.emailAddress only) must each match exactly one CodexBarCLI account; any
-ambiguity → no mapping → no file (claude-ab keeps a → b).
+ambiguity → no mapping → no file (the launcher keeps a → b).
 
 ## Provider visibility
 Each provider has an on/off toggle (persisted). Explicit off → never fetched.

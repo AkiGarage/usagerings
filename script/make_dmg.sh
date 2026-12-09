@@ -48,6 +48,10 @@ if [[ -e "$OUT" ]]; then
 fi
 /usr/bin/hdiutil create -quiet -volname "UsageRings $VERSION" -srcfolder "$STAGE" -format UDZO "$OUT"
 /usr/bin/hdiutil verify -quiet "$OUT"
+if [[ "$MODE" == "developer-id" ]]; then
+  /usr/bin/codesign --force --timestamp --sign "$IDENTITY" "$OUT"
+  /usr/bin/codesign --verify --strict "$OUT"
+fi
 echo "$OUT"
 if [[ "$MODE" == "developer-id" ]]; then
   echo "next (needs approval): xcrun notarytool submit \"$OUT\" --keychain-profile <profile> --wait && xcrun stapler staple \"$OUT\""
