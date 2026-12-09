@@ -35,9 +35,10 @@ CARD_WAIT_SECONDS = 60
 POLL_INTERVAL_SECONDS = 1.0
 AX_WALK_TIMEOUT_MS = 5000
 
-CUA_DRIVER = os.path.expanduser("~/.local/bin/cua-driver")
-if not os.path.isfile(CUA_DRIVER):
-    CUA_DRIVER = shutil.which("cua-driver") or CUA_DRIVER
+# Lookup order: $CUA_DRIVER, then PATH, then the conventional install location.
+CUA_DRIVER = (os.environ.get("CUA_DRIVER")
+              or shutil.which("cua-driver")
+              or os.path.expanduser("~/.local/bin/cua-driver"))
 
 # Framework paths are explicit so the script also works under a bare PATH
 # (the coding closeout runs commands with PATH=/usr/bin:/bin and no HOME).

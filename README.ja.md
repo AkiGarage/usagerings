@@ -42,6 +42,14 @@ Antigravityは初期状態ではモデル枠ごとにアカウントをまとめ
 
 Claudeの補助ログは使用量アカウントのIDを返しません。そのため、**Claude logs A/B** の制限警告は、アカウントのリング・ラベル・表示切替・Primary設定とは独立して表示します。取得順が変わっても、警告を別のアカウントに結び付けません。
 
+## リリース版のインストール
+
+1. 先にCodexBarをインストールし、表示したいプロバイダーにログインしてください（[対応プロバイダーと必要なもの](#対応プロバイダーと必要なもの)を参照）。UsageRingsはCodexBarCLIを通して使用量を読みます。
+2. [Releasesページ](https://github.com/AkiGarage/usagerings/releases)から `UsageRings-0.0.1-developer-id.dmg` をダウンロードします。
+3. DMGを開き、UsageRingsをApplicationsフォルダにドラッグしてから開きます。
+
+**macOS 14以降**が必要です。DMGはDeveloper IDで署名され、Appleの公証を受けています。0.0.1には自動アップデートがありません。新しいバージョンはReleasesページで確認してください。
+
 ## ビルドとインストール
 
 ソースをダウンロードまたはcloneし、そのディレクトリで実行します。
