@@ -43,6 +43,8 @@ enum UsageDurationFormat {
         formatter.timeZone = calendar.timeZone
         if calendar.isDate(date, inSameDayAs: now) {
             formatter.dateFormat = "HH:mm"
+        } else if calendar.component(.year, from: date) != calendar.component(.year, from: now) {
+            formatter.dateFormat = "yyyy/M/d HH:mm"
         } else {
             formatter.dateFormat = "M/d HH:mm"
         }
