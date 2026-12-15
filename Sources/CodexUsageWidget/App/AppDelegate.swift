@@ -379,7 +379,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         let toggleTitle = panel?.isVisible == true ? "Hide Panel" : "Show Panel"
         menu.addItem(NSMenuItem(title: toggleTitle, action: #selector(togglePanel), keyEquivalent: ""))
         menu.addItem(NSMenuItem(title: "Refresh", action: #selector(refreshUsage), keyEquivalent: ""))
-        if GeminiDedicatedWindow.lastFound == false {
+        if (persona as? MultiProviderPersona)?.geminiReadingEnabled == true {
             let g = NSMenuItem(title: "Gemini の読み取りを再試行", action: #selector(recreateGeminiWindow), keyEquivalent: "")
             g.target = self
             menu.addItem(g)
