@@ -1,0 +1,148 @@
+import Foundation
+
+struct WidgetFeedRow {
+    let reading: CloudReading
+    let observedAt: Date?
+    var slot: Int
+
+    var unavailable: Self {
+        Self(reading: CloudReading(provider: reading.provider, accountID: reading.accountID, window: reading.window,
+                                   remainingPercent: nil, resetAt: nil, availability: "unavailable"), observedAt: observedAt, slot: slot)
+    }
+}
+
+@MainActor
+final class WidgetFeed {
+    private var history = CloudSenderState()
+    private var rows: [WidgetFeedRow] = []
+    private let queue: DispatchQueue
+
+    init(queue: DispatchQueue = DispatchQueue(label: "UsageRings.WidgetFeed", qos: .utility)) {
+        self.queue = queue
+    }
+
+    func offer(_ snapshot: MultiUsageSnapshot, preferences: PanelPreferences,
+               targets: Set<ProviderID> = CloudSenderState.syncedProviders, partial: Bool = false) {
+        guard preferences.claudeWidgetFeedEnabled else { return }
+        let folder = preferences.claudeWidgetFeedFolder
+        let generation = preferences.feedGeneration
+        let token = generation.withLock { $0 }
+        let rows = update(snapshot, targets: targets, partial: partial)
+        queue.async {
+            guard generation.withLock({ $0 == token }) else { return }
+            let status = Self.write(rows, folder: folder)
+            DispatchQueue.main.async {
+                guard generation.withLock({ $0 == token }) else { return }
+                preferences.widgetFeedStatus = status
+            }
+        }
+    }
+
+    // Never read the display cache for providers outside this fetch.
+    func update(_ snapshot: MultiUsageSnapshot, targets: Set<ProviderID>, partial: Bool) -> [WidgetFeedRow] {
+        let previous = rows
+        let targetNames = Set(targets.map(\.rawValue))
+        rows = partial ? previous.filter { !targetNames.contains($0.reading.provider) } : []
+        let now = Date()
+        for var section in snapshot.sections where targets.contains(section.provider)
+            && CloudSenderState.syncedProviders.contains(section.provider) {
+            let provider = section.provider
+            let old = previous.filter { $0.reading.provider == provider.rawValue }
+            let accounts = section.displayAccounts
+            let slots = Dictionary(uniqueKeysWithValues: accounts.enumerated().map { ($1.index, $0 + 1) })
+            // Codex and Grok also set section.failureText on partial account failures.
+            let hasSuccess = section.accounts.contains { account in
+                !account.feedFailed && section.windows.contains { ($0.accountIndex ?? 0) == account.index }
+            }
+            let failed = section.isStale || (!hasSuccess && (section.failureText != nil || section.failureReason != nil))
+            if failed && section.accounts.isEmpty && !old.isEmpty {
+                rows += old.map(\.unavailable)
+                continue
+            }
+            var current = [WidgetFeedRow]()
+            // Gemini is observed independently by its monitor, never by the batch fetch.
+            if !failed && provider != .gemini {
+                for i in section.windows.indices where section.windows[i].observedAt == nil {
+                    let index = section.windows[i].accountIndex ?? 0
+                    if !accounts.contains(where: { $0.index == index && $0.feedFailed }) {
+                        section.windows[i].observedAt = snapshot.updatedAt
+                    }
+                }
+            }
+            let batch = MultiUsageSnapshot(sections: [section], codexSnapshot: nil, updatedAt: snapshot.updatedAt)
+            _ = history.makeReadings(batch, now: now) { reading, observed, account in
+                let row = WidgetFeedRow(reading: reading, observedAt: observed, slot: slots[account?.index ?? 0] ?? 1)
+                current.append(failed || account?.feedFailed == true ? row.unavailable : row)
+            }
+            if current.isEmpty && !old.isEmpty && provider == .gemini {
+                rows += old.map(\.unavailable)
+                continue
+            }
+            for account in accounts where failed || account.feedFailed || (provider == .gemini && current.isEmpty) {
+                let stableID = account.id.flatMap { $0.stableForCloud ? $0 : nil }
+                let id = history.readingID(for: CloudSenderState.readingKey(provider: provider, stableID: stableID))
+                let slot = slots[account.index] ?? 1
+                guard !current.contains(where: { $0.slot == slot }) else { continue }
+                let prior = old.filter { $0.reading.accountID == id && (stableID != nil || $0.slot == slot) }
+                if prior.isEmpty {
+                    let reading = CloudReading(provider: provider.rawValue, accountID: id,
+                                               window: provider == .grok ? "weekly" : "session",
+                                               remainingPercent: nil, resetAt: nil, availability: "unavailable")
+                    current.append(WidgetFeedRow(reading: reading, observedAt: nil, slot: slot))
+                } else {
+                    current += prior.map {
+                        var row = $0.unavailable
+                        row.slot = slot
+                        return row
+                    }
+                }
+            }
+            rows += current
+        }
+        rows.sort {
+            let a = $0.reading, b = $1.reading
+            return (a.provider, $0.slot, a.window) < (b.provider, $1.slot, b.window)
+        }
+        return rows
+    }
+
+    nonisolated static func directory(_ folder: String) -> URL? {
+        guard folder.hasPrefix("/") || folder.hasPrefix("~/"),
+              !folder.unicodeScalars.contains(where: CharacterSet.controlCharacters.contains) else { return nil }
+        return URL(fileURLWithPath: (folder as NSString).expandingTildeInPath, isDirectory: true)
+    }
+
+    nonisolated static func write(_ rows: [WidgetFeedRow], folder: String) -> String? {
+        guard let url = directory(folder) else { return "絶対パスまたは ~/ で始まるパスを入力してください" }
+        var isDirectory: ObjCBool = false
+        guard FileManager.default.fileExists(atPath: url.path, isDirectory: &isDirectory), isDirectory.boolValue else {
+            return "フォルダが見つかりません"
+        }
+        do {
+            let file = url.appendingPathComponent("usagerings-widget.csv")
+            try Data(csv(rows).utf8).write(to: file, options: .atomic)
+            return nil
+        } catch {
+            return "フォルダに書き込めません"
+        }
+    }
+
+    nonisolated static func csv(_ rows: [WidgetFeedRow]) -> String {
+        let formatter = ISO8601DateFormatter()
+        var output = "provider,window,slot,remaining_percent,reset_at,status,observed_at\n"
+        for row in rows {
+            let reading = row.reading
+            let observed = row.observedAt.map(formatter.string(from:)) ?? ""
+            let provider = reading.provider
+            let percent = reading.remainingPercent.map { String(Int($0.rounded())) } ?? ""
+            let reset = reading.resetAt.map(formatter.string(from:)) ?? ""
+            output += [provider, reading.window, String(row.slot), percent, reset, reading.availability, observed]
+                .joined(separator: ",") + "\n"
+        }
+        return output
+    }
+}
+
+private extension ProviderAccount {
+    var feedFailed: Bool { isStale || failureText != nil || failureReason != nil }
+}

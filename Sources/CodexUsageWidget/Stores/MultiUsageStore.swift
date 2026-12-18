@@ -96,6 +96,7 @@ final class MultiUsageStore: ObservableObject {
 
     private let dataSource: DataSource
     private let preferences: PanelPreferences?
+    private let widgetFeed = WidgetFeed()
     private var cloudSender: CloudSnapshotSender?
     private var refreshTask: Task<Void, Never>?
     private var claudeActivityTask: Task<Void, Never>?
@@ -372,6 +373,7 @@ final class MultiUsageStore: ObservableObject {
         rawSnapshot = displaySnapshot
         if targets.contains(.claude) { updateClaudeChoice(from: snapshot, now: Date()) }
         self.snapshot = visible(displaySnapshot)
+        if let preferences { widgetFeed.offer(snapshot, preferences: preferences, targets: targets, partial: partial) }
         if preferences?.cloudSyncEnabled == true, preferences?.cloudSyncStopping == false {
             // The sender gets the fresh observation (not retained stale values).
             if cloudDataComplete { cloudSender?.offer(snapshot) } else if !partial { refresh() }

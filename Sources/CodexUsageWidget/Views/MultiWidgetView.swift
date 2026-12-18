@@ -238,6 +238,15 @@ struct PanelSettingsView: View {
             Text(cloudSyncCaption)
                 .font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
             Divider()
+            Toggle("Claudeウィジェット用のCSVを保存", isOn: $preferences.claudeWidgetFeedEnabled)
+            TextField("保存先フォルダ（例：~/Documents）", text: $preferences.claudeWidgetFeedFolder)
+                .lineLimit(1).textFieldStyle(.roundedBorder).disabled(!preferences.claudeWidgetFeedEnabled)
+            Text("更新ごとにアカウント名を含まない使用状況を指定フォルダに保存します。")
+                .font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+            if preferences.claudeWidgetFeedEnabled, let status = preferences.widgetFeedStatus {
+                Text(status).font(.caption).foregroundStyle(.orange)
+            }
+            Divider()
             Toggle("アカウント名を一部伏せて表示", isOn: $preferences.showAccountNames)
             Toggle("Antigravityをアカウント別に表示", isOn: $preferences.splitAntigravityAccounts)
             Divider()
