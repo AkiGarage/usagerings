@@ -280,6 +280,28 @@ final class GeminiReadPolicyTests: XCTestCase {
         XCTAssertFalse(GeminiReadPolicy.shouldRead(halted, sig(60 * 60, idle: 15 * 60)))
     }
 }
+final class GeminiCloseAllTests: XCTestCase {
+    /// Healthy worker plus a drifted duplicate: retry must remove both so open can recreate.
+    func testRetryClosesHealthyWorkerAndDriftedDuplicateSoReplacementIsCreated() {
+        var windows: [(id: String, url: String)] = [("dup", "https://accounts.google.com/signin"), ("good", GeminiUsageURL.base)]
+        func best() -> String? {
+            windows.compactMap { w in GeminiDedicatedWindow.candidateRank(url: w.url, visible: false).map { ($0, w.id) } }
+                .min { $0.0 < $1.0 }?.1
+        }
+        let n = GeminiDedicatedWindow.closeAll(find: best, close: { id in windows.removeAll { $0.id == id }; return true })
+        XCTAssertEqual(n, 2)
+        XCTAssertNil(best(), "open only creates when no named worker remains")
+    }
+
+    func testCloseAllStopsWhenCloseFailsOrWindowPersists() {
+        XCTAssertEqual(GeminiDedicatedWindow.closeAll(find: { "a" }, close: { _ in false }), 0)
+        var calls = 0
+        XCTAssertEqual(GeminiDedicatedWindow.closeAll(find: { "a" }, close: { _ in calls += 1; return true }), 1)
+        XCTAssertEqual(calls, 1)
+        XCTAssertEqual(GeminiDedicatedWindow.closeAll(find: { nil }, close: { _ in true }), 0)
+    }
+}
+
 final class FakeGeminiBridge: ChromeUsageBridge, @unchecked Sendable {
     var chromeRunning = true
     var chromeFrontmost = true

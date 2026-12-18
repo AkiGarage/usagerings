@@ -404,6 +404,19 @@ enum GeminiDedicatedWindow {
         if GeminiUsageURL.isGemini(url) || GeminiUsageURL.isRecoverableEmptyTab(url) { return 1 }
         return 2
     }
+
+    /// Closes every hidden worker candidate, best first, so a retry never leaves a named duplicate
+    /// that would stop `openDedicatedWindow` from creating the replacement. Stops when none is
+    /// left, when a close fails or does not remove the window, or after `limit` windows.
+    @discardableResult
+    static func closeAll(find: () -> String?, close: (String) -> Bool, limit: Int = 8) -> Int {
+        var closed = 0, last: String?
+        while closed < limit, let id = find(), id != last, close(id) {
+            closed += 1
+            last = id
+        }
+        return closed
+    }
 }
 
 enum ChromeReadError: Error, Equatable {
@@ -646,8 +659,13 @@ struct LiveChromeBridge: ChromeUsageBridge {
 
     func closeDedicatedWindow() async {
         await Self.onQueue(cancelled: ()) {
-            guard Self.status(ask: false) == .granted, let (_, id) = Self.findDedicated() else { return }
-            _ = Self.send("core", "clos", direct: Self.windowByID(id))
+            guard Self.status(ask: false) == .granted else { return }
+            // All named hidden workers (healthy and drifted duplicates), not just the best-ranked one.
+            let n = GeminiDedicatedWindow.closeAll(find: { Self.findDedicated()?.1 }, close: { id in
+                if case .success = Self.send("core", "clos", direct: Self.windowByID(id)) { return true }
+                return false
+            })
+            guard n > 0 else { return }
             GeminiDedicatedWindow.record(found: nil) // closed on purpose (toggle off): no status line
         }
     }
