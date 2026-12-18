@@ -1,3 +1,4 @@
+import os
 import AppKit
 import SwiftUI
 
@@ -51,6 +52,26 @@ final class PanelPreferences: ObservableObject {
     static let barZoomRange = 0.6...2.5
     static let barZoomGestureStep = 0.05
     let defaults: UserDefaults
+    let feedGeneration = OSAllocatedUnfairLock(initialState: UInt64(0))
+    static let feedEnabledKey = "claudeWidgetFeedEnabledV1"
+    static let feedFolderKey = "claudeWidgetFeedFolderV1"
+    @Published var claudeWidgetFeedEnabled: Bool {
+        didSet {
+            guard oldValue != claudeWidgetFeedEnabled else { return }
+            feedGeneration.withLock { $0 &+= 1 }
+            defaults.set(claudeWidgetFeedEnabled, forKey: Self.feedEnabledKey)
+            widgetFeedStatus = nil
+        }
+    }
+    @Published var claudeWidgetFeedFolder: String {
+        didSet {
+            guard oldValue != claudeWidgetFeedFolder else { return }
+            feedGeneration.withLock { $0 &+= 1 }
+            defaults.set(claudeWidgetFeedFolder, forKey: Self.feedFolderKey)
+            widgetFeedStatus = nil
+        }
+    }
+    @Published var widgetFeedStatus: String?
     static let cloudSyncKey = "cloudSnapshotSyncEnabledV1"
     @Published private(set) var cloudSyncEnabled: Bool
     @Published private(set) var cloudSyncStopping = false
@@ -122,6 +143,8 @@ final class PanelPreferences: ObservableObject {
 
     init(defaults: UserDefaults = .standard) {
         self.defaults = defaults
+        claudeWidgetFeedEnabled = defaults.bool(forKey: Self.feedEnabledKey)
+        claudeWidgetFeedFolder = defaults.string(forKey: Self.feedFolderKey) ?? ""
         cloudSyncEnabled = defaults.bool(forKey: Self.cloudSyncKey)
         _ = AccountIdentitySalt.load(defaults: defaults)
         let stored = defaults.object(forKey: Self.zoomKey) as? Double ?? 1

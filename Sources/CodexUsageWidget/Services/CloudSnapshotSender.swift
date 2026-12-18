@@ -143,8 +143,6 @@ struct RetryPolicy {
 final class CloudSnapshotSender {
     static let stateKey = "cloudSnapshotSenderStateV1"
     static let interval: TimeInterval = 60
-    // Genuine Gemini readings sync alongside Codex, Claude and Grok; Antigravity is never a Gemini alias.
-    static let syncedProviders: Set<ProviderID> = [.codex, .claude, .grok, .gemini]
     private let defaults: UserDefaults
     private let transport: CloudSnapshotTransport
     private var state: CloudSenderState
@@ -181,7 +179,7 @@ final class CloudSnapshotSender {
 
     func offer(_ snapshot: MultiUsageSnapshot, now: Date = Date()) {
         guard enabled, state.quotaBlocked != true, pending == nil, now >= nextAttempt else { return }
-        let (readings, observedAt) = makeReadings(snapshot, now: now)
+        let (readings, observedAt) = state.makeReadings(snapshot, now: now)
         let refreshAge = state.lastObservedAt.map { observedAt < $0 || (now.timeIntervalSince($0) >= 600 && observedAt > $0) } ?? false
         guard !readings.isEmpty, readings.count <= 64, (readings != state.lastReadings || refreshAge), state.revision < Int64.max,
               snapshot.updatedAt.timeIntervalSince1970 >= 0, snapshot.updatedAt <= now else { return }
@@ -224,8 +222,24 @@ final class CloudSnapshotSender {
         defaults.set(data, forKey: Self.stateKey)
         return true
     }
+}
 
-    private func makeReadings(_ snapshot: MultiUsageSnapshot, now: Date) -> ([CloudReading], Date) {
+extension CloudSenderState {
+    // Genuine Gemini readings sync alongside Codex, Claude and Grok; Antigravity is never a Gemini alias.
+    static let syncedProviders: Set<ProviderID> = [.codex, .claude, .grok, .gemini]
+
+    static func readingKey(provider: ProviderID, stableID: AccountID?) -> String {
+        stableID.map { "\(provider.rawValue)/\($0.rawValue)" } ?? provider.rawValue
+    }
+
+    mutating func readingID(for key: String) -> UUID {
+        let id = accountIDs[key] ?? UUID()
+        accountIDs[key] = id
+        return id
+    }
+
+    mutating func makeReadings(_ snapshot: MultiUsageSnapshot, now: Date,
+                               onReading: (CloudReading, Date, ProviderAccount?) -> Void = { _, _, _ in }) -> ([CloudReading], Date) {
         var result: [CloudReading] = []
         var oldest: Date?
         var fallbackOldest: Date?
@@ -237,8 +251,8 @@ final class CloudSnapshotSender {
                     return now.timeIntervalSince(observed) >= GeminiReadPolicy.staleAfter
                 }
             if section.failureText != nil || section.isStale || geminiAgedOut,
-               let previous = state.lastReadings,
-               let observed = state.lastObservedAt, observed <= now {
+               let previous = lastReadings,
+               let observed = lastObservedAt, observed <= now {
                 let failed = previous.filter { $0.provider == section.provider.rawValue }
                 if !failed.isEmpty {
                     fallbackOldest = fallbackOldest.map { min($0, observed) } ?? observed
@@ -256,7 +270,7 @@ final class CloudSnapshotSender {
                 let stableID = account?.id.flatMap { $0.stableForCloud ? $0 : nil }
                 // Ambiguous multi-account readings are represented by one anonymous unavailable reading.
                 let unavailable = multi && stableID == nil
-                let key = stableID.map { "\(section.provider.rawValue)/\($0.rawValue)" } ?? section.provider.rawValue
+                let key = Self.readingKey(provider: section.provider, stableID: stableID)
                 let title = (limit.title.components(separatedBy: " · ").last ?? limit.title).lowercased()
                 let window: String
                 switch title {
@@ -275,15 +289,16 @@ final class CloudSnapshotSender {
                 if section.provider == .gemini, now.timeIntervalSince(observed) >= GeminiReadPolicy.staleAfter { continue }
                 oldest = oldest.map { min($0, observed) } ?? observed
                 seen.insert(readingKey)
-                let id = state.accountIDs[key] ?? UUID()
-                state.accountIDs[key] = id
+                let id = readingID(for: key)
                 let reset = limit.resetAt.flatMap { date in
                     date.timeIntervalSince1970.isFinite && date.timeIntervalSince1970 >= 0 &&
                         date <= Date(timeIntervalSince1970: floor(now.timeIntervalSince1970)).addingTimeInterval(90 * 24 * 60 * 60) ? date : nil
                 }
-                result.append(CloudReading(provider: section.provider.rawValue, accountID: id, window: window,
+                let reading = CloudReading(provider: section.provider.rawValue, accountID: id, window: window,
                                            remainingPercent: unavailable ? nil : limit.leftPercent,
-                                           resetAt: unavailable ? nil : reset, availability: unavailable ? "unavailable" : "available"))
+                                           resetAt: unavailable ? nil : reset, availability: unavailable ? "unavailable" : "available")
+                result.append(reading)
+                onReading(reading, observed, account)
             }
         }
         return (result.sorted { "\($0.provider)/\($0.accountID)/\($0.window)" < "\($1.provider)/\($1.accountID)/\($1.window)" }, oldest ?? fallbackOldest ?? snapshot.updatedAt)

@@ -1,0 +1,249 @@
+import XCTest
+@testable import CodexUsageWidget
+
+@MainActor
+final class WidgetFeedTests: XCTestCase {
+    private let date = Date(timeIntervalSince1970: 1_700_000_000.75)
+    private let header = "provider,window,slot,remaining_percent,reset_at,status,observed_at\n"
+    private let readings = [
+        CloudReading(provider: "codex", accountID: UUID(), window: "session", remainingPercent: 49.5,
+                     resetAt: Date(timeIntervalSince1970: 1_700_003_600), availability: "available"),
+        CloudReading(provider: "codex", accountID: UUID(), window: "weekly", remainingPercent: 100,
+                     resetAt: nil, availability: "available"),
+        CloudReading(provider: "claude", accountID: UUID(), window: "daily", remainingPercent: nil,
+                     resetAt: nil, availability: "unavailable")
+    ]
+
+    private var rows: [WidgetFeedRow] {
+        zip(readings, [1, 2, 1]).map { WidgetFeedRow(reading: $0, observedAt: date, slot: $1) }
+    }
+
+    private func drain(_ queue: DispatchQueue) async {
+        await withCheckedContinuation { continuation in
+            queue.async { DispatchQueue.main.async { continuation.resume() } }
+        }
+    }
+
+    private func temporaryFolder() throws -> URL {
+        let folder = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: false)
+        addTeardownBlock { try FileManager.default.removeItem(at: folder) }
+        return folder
+    }
+
+    func testExactCSV() async {
+        let csv = WidgetFeed.csv(rows)
+        XCTAssertEqual(csv, header + """
+        codex,session,1,50,2023-11-14T23:13:20Z,available,2023-11-14T22:13:20Z
+        codex,weekly,2,100,,available,2023-11-14T22:13:20Z
+        claude,daily,1,,,unavailable,2023-11-14T22:13:20Z
+
+        """)
+        XCTAssertFalse(csv.contains("@"))
+        for reading in readings { XCTAssertFalse(csv.lowercased().contains(reading.accountID.uuidString.lowercased())) }
+    }
+
+    func testAtomicReplacementWithHeaderOnly() async throws {
+        let folder = try temporaryFolder()
+        let file = folder.appendingPathComponent("usagerings-widget.csv")
+        XCTAssertNil(WidgetFeed.write(rows, folder: folder.path))
+        let old = try FileHandle(forReadingFrom: file)
+        defer { try? old.close() }
+        XCTAssertNil(WidgetFeed.write([], folder: folder.path))
+        XCTAssertEqual(try String(contentsOf: file, encoding: .utf8), header)
+        XCTAssertEqual(try old.readToEnd(), Data(WidgetFeed.csv(rows).utf8))
+    }
+
+    func testFolderValidation() async throws {
+        XCTAssertEqual(WidgetFeed.directory("~/Documents")?.path, NSHomeDirectory() + "/Documents")
+        XCTAssertNil(WidgetFeed.directory("relative"))
+        XCTAssertNil(WidgetFeed.directory("~someone/Documents"))
+        let folder = try temporaryFolder()
+        try Data().write(to: folder.appendingPathComponent("usagerings-widget.csv"))
+        XCTAssertNotNil(WidgetFeed.write([], folder: folder.appendingPathComponent("usagerings-widget.csv").path))
+    }
+
+    func testIndependentOptInAndFailureHistory() async throws {
+        let suite = "WidgetFeedTests-\(UUID())"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let preferences = PanelPreferences(defaults: defaults)
+        let queue = DispatchQueue(label: "WidgetFeedTests")
+        let feed = WidgetFeed(queue: queue)
+        let folder = try temporaryFolder()
+        let file = folder.appendingPathComponent("usagerings-widget.csv")
+        var limit = UsageLimit(title: "example@example.com · 5h", leftPercent: 49.5, resetText: "")
+        limit.observedAt = date
+        let snapshot = MultiUsageSnapshot(sections: [ProviderSection(provider: .codex, windows: [limit],
+            stats: [], failureText: nil)], codexSnapshot: nil, updatedAt: date)
+        XCTAssertFalse(preferences.claudeWidgetFeedEnabled)
+        XCTAssertEqual(preferences.claudeWidgetFeedFolder, "")
+        preferences.claudeWidgetFeedFolder = folder.path
+        feed.offer(snapshot, preferences: preferences)
+        await drain(queue)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: file.path))
+        preferences.claudeWidgetFeedEnabled = true
+        let missing = folder.appendingPathComponent("missing")
+        preferences.claudeWidgetFeedFolder = missing.path
+        feed.offer(snapshot, preferences: preferences)
+        await drain(queue)
+        XCTAssertEqual(preferences.widgetFeedStatus, "フォルダが見つかりません")
+        XCTAssertFalse(FileManager.default.fileExists(atPath: missing.path))
+        preferences.claudeWidgetFeedFolder = folder.path
+        feed.offer(snapshot, preferences: preferences)
+        await drain(queue)
+        XCTAssertNil(preferences.widgetFeedStatus)
+        XCTAssertEqual(try String(contentsOf: file, encoding: .utf8), header + "codex,session,1,50,,available,2023-11-14T22:13:20Z\n")
+        let failed = MultiUsageSnapshot(sections: [ProviderSection(provider: .codex, windows: [],
+            stats: [], failureText: "failed")], codexSnapshot: nil, updatedAt: date)
+        feed.offer(failed, preferences: preferences)
+        await drain(queue)
+        XCTAssertEqual(try String(contentsOf: file, encoding: .utf8), header + "codex,session,1,,,unavailable,2023-11-14T22:13:20Z\n")
+    }
+
+    func testMedianWriteTime() async throws {
+        let folder = try temporaryFolder().path
+        let rows = self.rows
+        var samples = [Double]()
+        for _ in 0..<100 {
+            let start = DispatchTime.now().uptimeNanoseconds
+            let status = WidgetFeed.write(rows, folder: folder)
+            samples.append(Double(DispatchTime.now().uptimeNanoseconds - start) / 1_000_000)
+            XCTAssertNil(status)
+        }
+        samples.sort()
+        print("WidgetFeed median (100 writes): \((samples[49] + samples[50]) / 2) ms")
+    }
+
+    func testStaleClaudeAccountKeepsOwnTimeAndClearsQuota() async {
+        var cached = UsageLimit(title: "5h", leftPercent: 50, resetText: "")
+        cached.observedAt = date
+        cached.resetAt = date.addingTimeInterval(3600)
+        cached.accountIndex = 0
+        let claude = ProviderSection(provider: .claude, windows: [cached], stats: [], failureText: nil,
+                                     accounts: [ProviderAccount(index: 0, failureText: "timeout", isStale: true)])
+        var fresh = UsageLimit(title: "5h", leftPercent: 75, resetText: "")
+        fresh.observedAt = date.addingTimeInterval(60)
+        let codex = ProviderSection(provider: .codex, windows: [fresh], stats: [], failureText: nil)
+        let batch = MultiUsageSnapshot(sections: [codex, claude], codexSnapshot: nil, updatedAt: date.addingTimeInterval(60))
+        let csv = WidgetFeed.csv(WidgetFeed().update(batch, targets: [.codex, .claude], partial: false))
+        XCTAssertEqual(csv, header + """
+        claude,session,1,,,unavailable,2023-11-14T22:13:20Z
+        codex,session,1,75,,available,2023-11-14T22:14:20Z
+
+        """)
+    }
+
+    func testGrokUsesFetchTimeAndIgnoresUntargetedDisplayCache() async {
+        let feed = WidgetFeed()
+        let limit = UsageLimit(title: "Grok Weekly", leftPercent: 63, resetText: "")
+        var grok = ProviderSection(provider: .grok, windows: [limit], stats: [], failureText: nil)
+        let full = MultiUsageSnapshot(sections: [grok], codexSnapshot: nil, updatedAt: date)
+        let expected = "grok,weekly,1,63,,available,2023-11-14T22:13:20Z\n"
+        XCTAssertEqual(WidgetFeed.csv(feed.update(full, targets: [.grok], partial: false)), header + expected)
+        let later = date.addingTimeInterval(60)
+        grok.windows[0].observedAt = later
+        let codex = ProviderSection(provider: .codex, windows: [UsageLimit(title: "5h", leftPercent: 25, resetText: "")],
+                                    stats: [], failureText: nil)
+        let merged = MultiUsageSnapshot(sections: [grok, codex], codexSnapshot: nil, updatedAt: later)
+        let csv = WidgetFeed.csv(feed.update(merged, targets: [.codex], partial: true))
+        XCTAssertEqual(csv, header + "codex,session,1,25,,available,2023-11-14T22:14:20Z\n" + expected)
+    }
+
+    func testFirstFailureOnlyForActiveProviders() async {
+        let failed = [ProviderID.claude, .grok, .codex].map {
+            ProviderSection(provider: $0, windows: [], stats: [], failureText: "timeout")
+        }
+        let batch = MultiUsageSnapshot(sections: failed, codexSnapshot: nil, updatedAt: date)
+        let csv = WidgetFeed.csv(WidgetFeed().update(batch, targets: [.claude, .grok], partial: false))
+        XCTAssertEqual(csv, header + "claude,session,1,,,unavailable,\ngrok,weekly,1,,,unavailable,\n")
+    }
+
+    func testQueuedWritesCancelledEvenIfSettingsRestored() async throws {
+        let suite = "WidgetFeedTests-\(UUID())"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let preferences = PanelPreferences(defaults: defaults)
+        let queue = DispatchQueue(label: "WidgetFeedTests.blocked")
+        let feed = WidgetFeed(queue: queue)
+        let folder = try temporaryFolder()
+        let other = try temporaryFolder()
+        preferences.claudeWidgetFeedEnabled = true
+        preferences.claudeWidgetFeedFolder = folder.path
+        let empty = MultiUsageSnapshot(sections: [], codexSnapshot: nil, updatedAt: date)
+        queue.suspend()
+        feed.offer(empty, preferences: preferences)
+        preferences.claudeWidgetFeedEnabled = false
+        preferences.claudeWidgetFeedEnabled = true
+        queue.resume()
+        await drain(queue)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: folder.appendingPathComponent("usagerings-widget.csv").path))
+        queue.suspend()
+        feed.offer(empty, preferences: preferences)
+        preferences.claudeWidgetFeedFolder = other.path
+        preferences.claudeWidgetFeedFolder = folder.path
+        queue.resume()
+        await drain(queue)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: folder.appendingPathComponent("usagerings-widget.csv").path))
+    }
+
+    private func profiles(_ provider: ProviderID) -> [ProviderAccount] {
+        (0..<2).map { index in
+            ProviderAccount(index: index, id: AccountID(provider: provider, source: "fixture", value: String(index), salt: Data()))
+        }
+    }
+
+    func testPartialAccountFailureKeepsFreshQuota() async {
+        for provider in [ProviderID.codex, .grok] {
+            var accounts = profiles(provider)
+            accounts[1].failureText = "Usage unavailable"
+            accounts[1].failureReason = .providerError
+            let window = provider == .codex ? "session" : "weekly"
+            var limit = UsageLimit(title: window, leftPercent: 75, resetText: "")
+            limit.accountIndex = 0
+            let section = ProviderSection(provider: provider, windows: [limit], stats: [],
+                                          failureText: "Some accounts unavailable", accounts: accounts)
+            let snapshot = MultiUsageSnapshot(sections: [section], codexSnapshot: nil, updatedAt: date)
+            let feed = WidgetFeed()
+            for _ in 0..<2 {
+                let csv = WidgetFeed.csv(feed.update(snapshot, targets: [provider], partial: false))
+                XCTAssertEqual(csv, header + """
+                \(provider.rawValue),\(window),1,75,,available,2023-11-14T22:13:20Z
+                \(provider.rawValue),\(window),2,,,unavailable,
+
+                """)
+            }
+        }
+    }
+
+    func testFailedClaudeProfilesReplacePendingPlaceholder() async {
+        let feed = WidgetFeed()
+        let pending = MultiUsageSnapshot(sections: [MultiUsageService.claudePendingSection], codexSnapshot: nil, updatedAt: date)
+        XCTAssertEqual(feed.update(pending, targets: [.claude], partial: false).count, 1)
+        var accounts = profiles(.claude)
+        for i in accounts.indices { accounts[i].failureText = "timeout" }
+        let failed = ProviderSection(provider: .claude, windows: [], stats: [], failureText: "failed", accounts: accounts)
+        let snapshot = MultiUsageSnapshot(sections: [failed], codexSnapshot: nil, updatedAt: date)
+        let csv = WidgetFeed.csv(feed.update(snapshot, targets: [.claude], partial: true))
+        XCTAssertEqual(csv, header + "claude,session,1,,,unavailable,\nclaude,session,2,,,unavailable,\n")
+    }
+
+    func testSlotsFollowDisplayOrderAcrossFreshFeedInstances() async {
+        var first = UsageLimit(title: "5h", leftPercent: 80, resetText: "")
+        first.accountIndex = 0
+        var second = UsageLimit(title: "5h", leftPercent: 20, resetText: "")
+        second.accountIndex = 1
+        let section = ProviderSection(provider: .codex, windows: [second, first], stats: [], failureText: nil,
+                                      accounts: profiles(.codex).reversed())
+        let batch = MultiUsageSnapshot(sections: [section], codexSnapshot: nil, updatedAt: date)
+        let a = WidgetFeed().update(batch, targets: [.codex], partial: false)
+        let b = WidgetFeed().update(batch, targets: [.codex], partial: false)
+        XCTAssertNotEqual(a.map(\.reading.accountID), b.map(\.reading.accountID))
+        XCTAssertEqual(WidgetFeed.csv(a), WidgetFeed.csv(b))
+        XCTAssertEqual(WidgetFeed.csv(a), header + """
+        codex,session,1,80,,available,2023-11-14T22:13:20Z
+        codex,session,2,20,,available,2023-11-14T22:13:20Z
+
+        """)
+    }
+}
