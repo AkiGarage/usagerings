@@ -31,6 +31,81 @@ final class WidgetFeedTests: XCTestCase {
         return folder
     }
 
+    func testAntigravityPoolsAppendToCSVAndStayOutOfCloud() async throws {
+        let json = """
+        [{"provider":"antigravity","usage":{"extraRateWindows":[
+          {"title":"Gemini 5-hour","window":{"windowMinutes":300,"usedPercent":3.78,"resetsAt":"2023-11-14T23:13:20Z"}},
+          {"title":"Gemini weekly","window":{"windowMinutes":10080,"usedPercent":85.29}},
+          {"title":"Claude/GPT 5-hour","usageKnown":false,"window":{"windowMinutes":300,"usedPercent":0}},
+          {"title":"Claude/GPT weekly","window":{"windowMinutes":10080,"usedPercent":100}}
+        ]}}]
+        """
+        let section = try MultiProviderParser.parse(Data(json.utf8), provider: .antigravity, now: date)
+        var limit = UsageLimit(title: "5h", leftPercent: 50, resetText: "")
+        limit.observedAt = date
+        let codex = ProviderSection(provider: .codex, windows: [limit], stats: [], failureText: nil)
+        let before = MultiUsageSnapshot(sections: [codex], codexSnapshot: nil, updatedAt: date)
+        let after = MultiUsageSnapshot(sections: [section, codex], codexSnapshot: nil, updatedAt: date)
+        var cloud = CloudSenderState()
+        let original = cloud.makeReadings(before, now: date).0
+        XCTAssertEqual(original.count, 1)
+        XCTAssertEqual(cloud.makeReadings(after, now: date).0, original)
+
+        let feed = WidgetFeed()
+        let prefix = WidgetFeed.csv(feed.update(before, targets: WidgetFeed.providers, partial: false))
+        XCTAssertEqual(prefix, header + "codex,session,1,50,,available,2023-11-14T22:13:20Z\n")
+        let csv = WidgetFeed.csv(feed.update(after, targets: WidgetFeed.providers, partial: false))
+        XCTAssertEqual(csv, prefix + """
+        antigravity_claude_gpt,session,1,,,unavailable,
+        antigravity_claude_gpt,weekly,1,0,,available,2023-11-14T22:13:20Z
+        antigravity_gemini,session,1,96,2023-11-14T23:13:20Z,available,2023-11-14T22:13:20Z
+        antigravity_gemini,weekly,1,15,,available,2023-11-14T22:13:20Z
+
+        """)
+        XCTAssertEqual(WidgetFeed.csv(feed.update(before, targets: [.codex], partial: true)), csv)
+        let cachedJSON = json.replacingOccurrences(of: #""provider":"#, with: #""source":"offline","provider":"#)
+        let cached = try MultiProviderParser.parse(Data(cachedJSON.utf8), provider: .antigravity, now: date)
+        let cachedBatch = MultiUsageSnapshot(sections: [cached], codexSnapshot: nil, updatedAt: date)
+        XCTAssertTrue(WidgetFeed().update(cachedBatch, targets: [.antigravity], partial: false)
+            .allSatisfy { $0.reading.availability == "unavailable" })
+        let offline = ProviderSection(provider: .antigravity, windows: [], stats: [], failureText: "Offline", failureReason: .logout)
+        let failed = MultiUsageSnapshot(sections: [offline], codexSnapshot: nil, updatedAt: date)
+        let rows = feed.update(failed, targets: [.antigravity], partial: true)
+        XCTAssertEqual(rows.count, 5)
+        XCTAssertEqual(WidgetFeed.csv(Array(rows.prefix(1))), prefix)
+        XCTAssertTrue(rows.dropFirst().allSatisfy {
+            $0.reading.availability == "unavailable" && $0.reading.remainingPercent == nil && $0.reading.resetAt == nil
+        })
+    }
+
+    func testAntigravityModelFallbackUsesLowestRemainingPerAccountAndPeriod() async throws {
+        let json = """
+        [{"usage":{"extraRateWindows":[
+          {"title":"Gemini Flash","window":{"windowMinutes":300,"usedPercent":20}},
+          {"title":"Gemini Pro","window":{"windowMinutes":300,"usedPercent":58}},
+          {"title":"Gemini Pro","window":{"windowMinutes":1440,"usedPercent":99}},
+          {"title":"Unknown","window":{"windowMinutes":300,"usedPercent":99}}
+        ]}},{"usage":{"extraRateWindows":[
+          {"title":"Sonnet","window":{"windowMinutes":300,"usedPercent":22}},
+          {"title":"GPT-OSS","window":{"windowMinutes":300,"usedPercent":10}}
+        ]}}]
+        """
+        var section = try MultiProviderParser.parse(Data(json.utf8), provider: .antigravity, now: date)
+        let feed = WidgetFeed()
+        func update() -> [WidgetFeedRow] {
+            let batch = MultiUsageSnapshot(sections: [section], codexSnapshot: nil, updatedAt: date)
+            return feed.update(batch, targets: [.antigravity], partial: false)
+        }
+        let rows = update()
+        XCTAssertEqual(rows.count, 8)
+        XCTAssertEqual(rows.map(\.slot), [1, 1, 2, 2, 1, 1, 2, 2])
+        XCTAssertEqual(rows.map(\.reading.remainingPercent), [nil, nil, 78, nil, 42, nil, nil, nil])
+        section.accounts[0].isStale = true
+        XCTAssertEqual(update().compactMap(\.reading.remainingPercent), [78])
+        section.isStale = true
+        XCTAssertTrue(update().allSatisfy { $0.reading.availability == "unavailable" })
+    }
+
     func testExactCSV() async {
         let csv = WidgetFeed.csv(rows)
         XCTAssertEqual(csv, header + """

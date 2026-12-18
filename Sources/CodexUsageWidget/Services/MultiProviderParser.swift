@@ -97,8 +97,10 @@ enum MultiProviderParser {
             do {
                 let payload = try JSONSerialization.data(withJSONObject: [entry])
                 let parsed = try parseSingle(payload, provider: provider, now: now, timeZone: timeZone)
+                let offline = (entry["source"] as? String)?.lowercased() == "offline"
                 section.windows += parsed.windows.map { window in
                     var window = window
+                    if offline { window.antigravityPeriod = nil }
                     if entries.count > 1 { window.accountIndex = index }
                     return window
                 }
@@ -165,6 +167,9 @@ enum MultiProviderParser {
             let resetsAt = sanitizedResetDate(raw.resetsAt)
             var limit = UsageLimit(title: title, leftPercent: min(max(100 - usedPercent, 0), 100),
                                    resetText: resetText(for: raw, resetsAt: resetsAt, now: now))
+            if provider == .antigravity {
+                limit.antigravityPeriod = raw.windowMinutes.flatMap(UsageLimit.AntigravityPeriod.init(rawValue:))
+            }
             limit.resetAt = resetsAt
             limits.append(limit)
         }

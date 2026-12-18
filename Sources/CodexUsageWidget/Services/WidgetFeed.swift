@@ -13,6 +13,12 @@ struct WidgetFeedRow {
 
 @MainActor
 final class WidgetFeed {
+    nonisolated static let providers = CloudSenderState.syncedProviders.union([.antigravity])
+    private static let pools = [
+        ("Claude and GPT models", "antigravity_claude_gpt"),
+        ("Gemini Models", "antigravity_gemini")
+    ]
+    private var poolRows: [WidgetFeedRow] = []
     private var history = CloudSenderState()
     private var rows: [WidgetFeedRow] = []
     private let queue: DispatchQueue
@@ -22,7 +28,7 @@ final class WidgetFeed {
     }
 
     func offer(_ snapshot: MultiUsageSnapshot, preferences: PanelPreferences,
-               targets: Set<ProviderID> = CloudSenderState.syncedProviders, partial: Bool = false) {
+               targets: Set<ProviderID> = WidgetFeed.providers, partial: Bool = false) {
         guard preferences.claudeWidgetFeedEnabled else { return }
         let folder = preferences.claudeWidgetFeedFolder
         let generation = preferences.feedGeneration
@@ -103,7 +109,48 @@ final class WidgetFeed {
             let a = $0.reading, b = $1.reading
             return (a.provider, $0.slot, a.window) < (b.provider, $1.slot, b.window)
         }
-        return rows
+        if targets.contains(.antigravity) {
+            if let section = snapshot.sections.first(where: { $0.provider == .antigravity }) {
+                poolRows = antigravityRows(section, updatedAt: snapshot.updatedAt)
+            } else {
+                poolRows = poolRows.map(\.unavailable)
+            }
+        } else if !partial {
+            poolRows = []
+        }
+        return rows + poolRows
+    }
+
+    // Keep the two shared pools separate from CloudKit's provider/account/window keys.
+    private func antigravityRows(_ section: ProviderSection, updatedAt: Date) -> [WidgetFeedRow] {
+        let failed = section.isStale || section.failureReason != nil ||
+            (section.failureText != nil && !section.accounts.contains(where: \.feedFailed))
+        if failed && section.accounts.isEmpty && !poolRows.isEmpty {
+            return poolRows.map(\.unavailable)
+        }
+        var result: [WidgetFeedRow] = []
+        for (group, provider) in Self.pools {
+            for (index, account) in section.displayAccounts.enumerated() {
+                let key = CloudSenderState.readingKey(provider: .antigravity, stableID: account.id)
+                let id = history.readingID(for: key)
+                let limits = section.windows.filter {
+                    ($0.accountIndex ?? 0) == account.index && ServiceRowModel.antigravityGroupName($0.title) == group
+                }
+                for period in UsageLimit.AntigravityPeriod.allCases {
+                    var pool = section
+                    pool.windows = limits.filter { $0.antigravityPeriod == period }
+                    let limit = pool.lowestLeftWindow
+                    let available = !failed && !account.feedFailed && limit != nil
+                    let reading = CloudReading(provider: provider, accountID: id, window: period == .session ? "session" : "weekly",
+                                               remainingPercent: available ? limit?.leftPercent : nil,
+                                               resetAt: available ? limit?.resetAt : nil,
+                                               availability: available ? "available" : "unavailable")
+                    let observed = limit?.observedAt ?? (available ? updatedAt : nil)
+                    result.append(WidgetFeedRow(reading: reading, observedAt: observed, slot: index + 1))
+                }
+            }
+        }
+        return result
     }
 
     nonisolated static func directory(_ folder: String) -> URL? {
