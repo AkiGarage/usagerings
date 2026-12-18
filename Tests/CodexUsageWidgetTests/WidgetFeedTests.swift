@@ -4,7 +4,7 @@ import XCTest
 @MainActor
 final class WidgetFeedTests: XCTestCase {
     private let date = Date(timeIntervalSince1970: 1_700_000_000.75)
-    private let header = "provider,window,slot,remaining_percent,reset_at,status,observed_at\n"
+    private let header = "provider,window,slot,remaining_percent,reset_at,status,observed_at,tone\n"
     private let readings = [
         CloudReading(provider: "codex", accountID: UUID(), window: "session", remainingPercent: 49.5,
                      resetAt: Date(timeIntervalSince1970: 1_700_003_600), availability: "available"),
@@ -53,13 +53,13 @@ final class WidgetFeedTests: XCTestCase {
 
         let feed = WidgetFeed()
         let prefix = WidgetFeed.csv(feed.update(before, targets: WidgetFeed.providers, partial: false))
-        XCTAssertEqual(prefix, header + "codex,session,1,50,,available,2023-11-14T22:13:20Z\n")
+        XCTAssertEqual(prefix, header + "codex,session,1,50,,available,2023-11-14T22:13:20Z,healthy\n")
         let csv = WidgetFeed.csv(feed.update(after, targets: WidgetFeed.providers, partial: false))
         XCTAssertEqual(csv, prefix + """
-        antigravity_claude_gpt,session,1,,,unavailable,
-        antigravity_claude_gpt,weekly,1,0,,available,2023-11-14T22:13:20Z
-        antigravity_gemini,session,1,96,2023-11-14T23:13:20Z,available,2023-11-14T22:13:20Z
-        antigravity_gemini,weekly,1,15,,available,2023-11-14T22:13:20Z
+        antigravity_claude_gpt,session,1,,,unavailable,,
+        antigravity_claude_gpt,weekly,1,0,,available,2023-11-14T22:13:20Z,critical
+        antigravity_gemini,session,1,96,2023-11-14T23:13:20Z,available,2023-11-14T22:13:20Z,healthy
+        antigravity_gemini,weekly,1,15,,available,2023-11-14T22:13:20Z,critical
 
         """)
         XCTAssertEqual(WidgetFeed.csv(feed.update(before, targets: [.codex], partial: true)), csv)
@@ -109,13 +109,29 @@ final class WidgetFeedTests: XCTestCase {
     func testExactCSV() async {
         let csv = WidgetFeed.csv(rows)
         XCTAssertEqual(csv, header + """
-        codex,session,1,50,2023-11-14T23:13:20Z,available,2023-11-14T22:13:20Z
-        codex,weekly,2,100,,available,2023-11-14T22:13:20Z
-        claude,daily,1,,,unavailable,2023-11-14T22:13:20Z
+        codex,session,1,50,2023-11-14T23:13:20Z,available,2023-11-14T22:13:20Z,healthy
+        codex,weekly,2,100,,available,2023-11-14T22:13:20Z,healthy
+        claude,daily,1,,,unavailable,2023-11-14T22:13:20Z,
 
         """)
         XCTAssertFalse(csv.contains("@"))
         for reading in readings { XCTAssertFalse(csv.lowercased().contains(reading.accountID.uuidString.lowercased())) }
+    }
+
+    func testToneUsesUnroundedRemainingPercent() async {
+        let limits: [Double?] = [19.6, 34.6, 35, nil]
+        let rows = limits.map { left in
+            let reading = CloudReading(provider: "claude", accountID: UUID(), window: "session",
+                                       remainingPercent: left, resetAt: nil, availability: left == nil ? "unavailable" : "available")
+            return WidgetFeedRow(reading: reading, observedAt: nil, slot: 1)
+        }
+        XCTAssertEqual(WidgetFeed.csv(rows), header + """
+        claude,session,1,20,,available,,critical
+        claude,session,1,35,,available,,warning
+        claude,session,1,35,,available,,healthy
+        claude,session,1,,,unavailable,,
+
+        """)
     }
 
     func testAtomicReplacementWithHeaderOnly() async throws {
@@ -168,12 +184,12 @@ final class WidgetFeedTests: XCTestCase {
         feed.offer(snapshot, preferences: preferences)
         await drain(queue)
         XCTAssertNil(preferences.widgetFeedStatus)
-        XCTAssertEqual(try String(contentsOf: file, encoding: .utf8), header + "codex,session,1,50,,available,2023-11-14T22:13:20Z\n")
+        XCTAssertEqual(try String(contentsOf: file, encoding: .utf8), header + "codex,session,1,50,,available,2023-11-14T22:13:20Z,healthy\n")
         let failed = MultiUsageSnapshot(sections: [ProviderSection(provider: .codex, windows: [],
             stats: [], failureText: "failed")], codexSnapshot: nil, updatedAt: date)
         feed.offer(failed, preferences: preferences)
         await drain(queue)
-        XCTAssertEqual(try String(contentsOf: file, encoding: .utf8), header + "codex,session,1,,,unavailable,2023-11-14T22:13:20Z\n")
+        XCTAssertEqual(try String(contentsOf: file, encoding: .utf8), header + "codex,session,1,,,unavailable,2023-11-14T22:13:20Z,\n")
     }
 
     func testMedianWriteTime() async throws {
@@ -203,8 +219,8 @@ final class WidgetFeedTests: XCTestCase {
         let batch = MultiUsageSnapshot(sections: [codex, claude], codexSnapshot: nil, updatedAt: date.addingTimeInterval(60))
         let csv = WidgetFeed.csv(WidgetFeed().update(batch, targets: [.codex, .claude], partial: false))
         XCTAssertEqual(csv, header + """
-        claude,session,1,,,unavailable,2023-11-14T22:13:20Z
-        codex,session,1,75,,available,2023-11-14T22:14:20Z
+        claude,session,1,,,unavailable,2023-11-14T22:13:20Z,
+        codex,session,1,75,,available,2023-11-14T22:14:20Z,healthy
 
         """)
     }
@@ -214,7 +230,7 @@ final class WidgetFeedTests: XCTestCase {
         let limit = UsageLimit(title: "Grok Weekly", leftPercent: 63, resetText: "")
         var grok = ProviderSection(provider: .grok, windows: [limit], stats: [], failureText: nil)
         let full = MultiUsageSnapshot(sections: [grok], codexSnapshot: nil, updatedAt: date)
-        let expected = "grok,weekly,1,63,,available,2023-11-14T22:13:20Z\n"
+        let expected = "grok,weekly,1,63,,available,2023-11-14T22:13:20Z,healthy\n"
         XCTAssertEqual(WidgetFeed.csv(feed.update(full, targets: [.grok], partial: false)), header + expected)
         let later = date.addingTimeInterval(60)
         grok.windows[0].observedAt = later
@@ -222,7 +238,7 @@ final class WidgetFeedTests: XCTestCase {
                                     stats: [], failureText: nil)
         let merged = MultiUsageSnapshot(sections: [grok, codex], codexSnapshot: nil, updatedAt: later)
         let csv = WidgetFeed.csv(feed.update(merged, targets: [.codex], partial: true))
-        XCTAssertEqual(csv, header + "codex,session,1,25,,available,2023-11-14T22:14:20Z\n" + expected)
+        XCTAssertEqual(csv, header + "codex,session,1,25,,available,2023-11-14T22:14:20Z,warning\n" + expected)
     }
 
     func testFirstFailureOnlyForActiveProviders() async {
@@ -231,7 +247,47 @@ final class WidgetFeedTests: XCTestCase {
         }
         let batch = MultiUsageSnapshot(sections: failed, codexSnapshot: nil, updatedAt: date)
         let csv = WidgetFeed.csv(WidgetFeed().update(batch, targets: [.claude, .grok], partial: false))
-        XCTAssertEqual(csv, header + "claude,session,1,,,unavailable,\ngrok,weekly,1,,,unavailable,\n")
+        XCTAssertEqual(csv, header + "claude,session,1,,,unavailable,,\ngrok,weekly,1,,,unavailable,,\n")
+    }
+
+    func testFailureWhileDisabledInvalidatesCachedRowsBeforePartialExport() async throws {
+        let suite = "WidgetFeedTests-\(UUID())"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let preferences = PanelPreferences(defaults: defaults)
+        let queue = DispatchQueue(label: "WidgetFeedTests")
+        let feed = WidgetFeed(queue: queue)
+        let folder = try temporaryFolder()
+        let file = folder.appendingPathComponent("usagerings-widget.csv")
+        preferences.claudeWidgetFeedFolder = folder.path
+        preferences.claudeWidgetFeedEnabled = true
+        var gemini = UsageLimit(title: "Gemini 5-hour", leftPercent: 96, resetText: "")
+        gemini.antigravityPeriod = .session
+        let pool = ProviderSection(provider: .antigravity, windows: [gemini], stats: [], failureText: nil)
+        let limit = UsageLimit(title: "5h", leftPercent: 34.6, resetText: "")
+        let claude = ProviderSection(provider: .claude, windows: [limit], stats: [], failureText: nil)
+        feed.offer(MultiUsageSnapshot(sections: [pool, claude], codexSnapshot: nil, updatedAt: date), preferences: preferences)
+        await drain(queue)
+        let initial = try String(contentsOf: file, encoding: .utf8)
+        XCTAssertTrue(initial.contains("antigravity_gemini,session,1,96,,available,"))
+        XCTAssertTrue(initial.contains("claude,session,1,35,,available,"))
+
+        preferences.claudeWidgetFeedEnabled = false
+        let failures = [ProviderID.antigravity, .claude].map {
+            ProviderSection(provider: $0, windows: [], stats: [], failureText: "Offline")
+        }
+        feed.offer(MultiUsageSnapshot(sections: failures, codexSnapshot: nil, updatedAt: date), preferences: preferences)
+        await drain(queue)
+        XCTAssertEqual(try String(contentsOf: file, encoding: .utf8), initial)
+
+        preferences.claudeWidgetFeedEnabled = true
+        let codex = ProviderSection(provider: .codex, windows: [limit], stats: [], failureText: nil)
+        feed.offer(MultiUsageSnapshot(sections: [codex], codexSnapshot: nil, updatedAt: date),
+                   preferences: preferences, targets: [.codex], partial: true)
+        await drain(queue)
+        let exported = try String(contentsOf: file, encoding: .utf8)
+        XCTAssertTrue(exported.contains("codex,session,1,35,,available,"))
+        XCTAssertEqual(exported.components(separatedBy: ",available,").count - 1, 1, exported)
     }
 
     func testQueuedWritesCancelledEvenIfSettingsRestored() async throws {
@@ -283,8 +339,8 @@ final class WidgetFeedTests: XCTestCase {
             for _ in 0..<2 {
                 let csv = WidgetFeed.csv(feed.update(snapshot, targets: [provider], partial: false))
                 XCTAssertEqual(csv, header + """
-                \(provider.rawValue),\(window),1,75,,available,2023-11-14T22:13:20Z
-                \(provider.rawValue),\(window),2,,,unavailable,
+                \(provider.rawValue),\(window),1,75,,available,2023-11-14T22:13:20Z,healthy
+                \(provider.rawValue),\(window),2,,,unavailable,,
 
                 """)
             }
@@ -300,7 +356,7 @@ final class WidgetFeedTests: XCTestCase {
         let failed = ProviderSection(provider: .claude, windows: [], stats: [], failureText: "failed", accounts: accounts)
         let snapshot = MultiUsageSnapshot(sections: [failed], codexSnapshot: nil, updatedAt: date)
         let csv = WidgetFeed.csv(feed.update(snapshot, targets: [.claude], partial: true))
-        XCTAssertEqual(csv, header + "claude,session,1,,,unavailable,\nclaude,session,2,,,unavailable,\n")
+        XCTAssertEqual(csv, header + "claude,session,1,,,unavailable,,\nclaude,session,2,,,unavailable,,\n")
     }
 
     func testSlotsFollowDisplayOrderAcrossFreshFeedInstances() async {
@@ -316,8 +372,8 @@ final class WidgetFeedTests: XCTestCase {
         XCTAssertNotEqual(a.map(\.reading.accountID), b.map(\.reading.accountID))
         XCTAssertEqual(WidgetFeed.csv(a), WidgetFeed.csv(b))
         XCTAssertEqual(WidgetFeed.csv(a), header + """
-        codex,session,1,80,,available,2023-11-14T22:13:20Z
-        codex,session,2,20,,available,2023-11-14T22:13:20Z
+        codex,session,1,80,,available,2023-11-14T22:13:20Z,healthy
+        codex,session,2,20,,available,2023-11-14T22:13:20Z,warning
 
         """)
     }

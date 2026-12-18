@@ -29,11 +29,12 @@ final class WidgetFeed {
 
     func offer(_ snapshot: MultiUsageSnapshot, preferences: PanelPreferences,
                targets: Set<ProviderID> = WidgetFeed.providers, partial: Bool = false) {
+        // A partial export after re-enabling must reflect failures while disabled.
+        let rows = update(snapshot, targets: targets, partial: partial)
         guard preferences.claudeWidgetFeedEnabled else { return }
         let folder = preferences.claudeWidgetFeedFolder
         let generation = preferences.feedGeneration
         let token = generation.withLock { $0 }
-        let rows = update(snapshot, targets: targets, partial: partial)
         queue.async {
             guard generation.withLock({ $0 == token }) else { return }
             let status = Self.write(rows, folder: folder)
@@ -176,14 +177,21 @@ final class WidgetFeed {
 
     nonisolated static func csv(_ rows: [WidgetFeedRow]) -> String {
         let formatter = ISO8601DateFormatter()
-        var output = "provider,window,slot,remaining_percent,reset_at,status,observed_at\n"
+        var output = "provider,window,slot,remaining_percent,reset_at,status,observed_at,tone\n"
         for row in rows {
             let reading = row.reading
             let observed = row.observedAt.map(formatter.string(from:)) ?? ""
             let provider = reading.provider
             let percent = reading.remainingPercent.map { String(Int($0.rounded())) } ?? ""
             let reset = reading.resetAt.map(formatter.string(from:)) ?? ""
-            output += [provider, reading.window, String(row.slot), percent, reset, reading.availability, observed]
+            let tone = reading.remainingPercent.map {
+                switch UsageLimit(title: "", leftPercent: $0, resetText: "").tone {
+                case .healthy: "healthy"
+                case .warning: "warning"
+                case .critical: "critical"
+                }
+            } ?? ""
+            output += [provider, reading.window, String(row.slot), percent, reset, reading.availability, observed, tone]
                 .joined(separator: ",") + "\n"
         }
         return output
