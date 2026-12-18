@@ -93,6 +93,26 @@ final class GeminiAppUsageParserTests: XCTestCase {
         XCTAssertFalse(GeminiUsageURL.isUsagePage("http://gemini.google.com/usage"))
     }
 
+    func testOnlyKnownBlankOrBrowserErrorTabsAreRecoverable() {
+        for url in ["", "about:blank", "chrome://newtab/", "chrome-error://chromewebdata/"] {
+            XCTAssertTrue(GeminiUsageURL.isRecoverableEmptyTab(url), url)
+        }
+        for url in ["https://accounts.google.com/signin", "https://example.com/", "chrome://settings/"] {
+            XCTAssertFalse(GeminiUsageURL.isRecoverableEmptyTab(url), url)
+        }
+    }
+
+    func testDedicatedSelectionPrefersExactHiddenUsageAndNeverTouchesVisibleWindow() {
+        XCTAssertNil(GeminiDedicatedWindow.candidateRank(url: GeminiUsageURL.base, visible: true))
+        XCTAssertNil(GeminiDedicatedWindow.candidateRank(url: "https://gemini.google.com/app", visible: true))
+        XCTAssertEqual(GeminiDedicatedWindow.candidateRank(url: GeminiUsageURL.base, visible: false), 0)
+        XCTAssertEqual(GeminiDedicatedWindow.candidateRank(url: "about:blank", visible: false), 1)
+        XCTAssertEqual(GeminiDedicatedWindow.candidateRank(url: "https://accounts.google.com/signin", visible: false), 2)
+        XCTAssertTrue(GeminiUsageURL.requiresUserAuthentication("https://accounts.google.com/signin"))
+        XCTAssertTrue(GeminiUsageURL.requiresUserAuthentication("https://www.google.com/sorry/index"))
+        XCTAssertFalse(GeminiUsageURL.requiresUserAuthentication("https://accounts.google.com.example.org/signin"))
+    }
+
     func testRawEventsNeverPromptAndTimeOut() {
         XCTAssertEqual(LiveChromeBridge.code("getd"), 0x6765_7464)
         XCTAssertTrue(LiveChromeBridge.sendOptions.contains(.neverInteract))
@@ -260,6 +280,28 @@ final class GeminiReadPolicyTests: XCTestCase {
         XCTAssertFalse(GeminiReadPolicy.shouldRead(halted, sig(60 * 60, idle: 15 * 60)))
     }
 }
+final class GeminiCloseAllTests: XCTestCase {
+    /// Healthy worker plus a drifted duplicate: retry must remove both so open can recreate.
+    func testRetryClosesHealthyWorkerAndDriftedDuplicateSoReplacementIsCreated() {
+        var windows: [(id: String, url: String)] = [("dup", "https://accounts.google.com/signin"), ("good", GeminiUsageURL.base)]
+        func best() -> String? {
+            windows.compactMap { w in GeminiDedicatedWindow.candidateRank(url: w.url, visible: false).map { ($0, w.id) } }
+                .min { $0.0 < $1.0 }?.1
+        }
+        let n = GeminiDedicatedWindow.closeAll(find: best, close: { id in windows.removeAll { $0.id == id }; return true })
+        XCTAssertEqual(n, 2)
+        XCTAssertNil(best(), "open only creates when no named worker remains")
+    }
+
+    func testCloseAllStopsWhenCloseFailsOrWindowPersists() {
+        XCTAssertEqual(GeminiDedicatedWindow.closeAll(find: { "a" }, close: { _ in false }), 0)
+        var calls = 0
+        XCTAssertEqual(GeminiDedicatedWindow.closeAll(find: { "a" }, close: { _ in calls += 1; return true }), 1)
+        XCTAssertEqual(calls, 1)
+        XCTAssertEqual(GeminiDedicatedWindow.closeAll(find: { nil }, close: { _ in true }), 0)
+    }
+}
+
 final class FakeGeminiBridge: ChromeUsageBridge, @unchecked Sendable {
     var chromeRunning = true
     var chromeFrontmost = true
@@ -541,6 +583,51 @@ final class GeminiAppUsageMonitorTests: XCTestCase {
         XCTAssertTrue(m.section.failureText?.contains("自動で再読込") ?? false, m.section.failureText ?? "")
         now = now.addingTimeInterval(300); await m.tick()
         XCTAssertEqual(b.textReads, 2, "the next ordinary read happens after 5 minutes")
+    }
+
+    func testGenericBridgeFailureRecoversAtNormalCadenceWithoutHalt() async {
+        let b = FakeGeminiBridge(); b.text = .failure(.failed); b.chromeFrontmost = false
+        var now = noon
+        let m = make(b, now: now)
+        m.clock = { now }
+        await m.setEnabled(true)
+        XCTAssertEqual(b.textReads, 1)
+        XCTAssertFalse(m.state.halted)
+        XCTAssertFalse(defaults.bool(forKey: GeminiAppUsageMonitor.haltedKey))
+        XCTAssertTrue(m.section.failureText?.contains("自動再試行") == true)
+        b.text = .success("Current usage\n40% used\nWeekly limit\n10% used")
+        now = now.addingTimeInterval(299); await m.tick()
+        XCTAssertEqual(b.textReads, 1)
+        now = now.addingTimeInterval(1); await m.tick()
+        XCTAssertEqual(b.textReads, 2)
+        XCTAssertEqual(m.section.windows.map(\.leftPercent), [60, 90])
+        XCTAssertFalse(m.section.isStale)
+    }
+
+    func testRedirectOutsideGeminiHaltsAndDoesNotFabricateNumbers() async {
+        let b = FakeGeminiBridge(); b.text = .failure(.unexpectedPage)
+        let m = make(b, now: noon)
+        await m.setEnabled(true)
+        XCTAssertTrue(m.state.halted)
+        XCTAssertTrue(m.section.windows.isEmpty)
+        XCTAssertTrue(m.section.failureText?.contains("専用ウィンドウを再作成") == true)
+    }
+
+    func testExplicitRecreateReplacesWorkerAndRecoversAfterRedirectWithoutChangingOtherPreferences() async {
+        let b = FakeGeminiBridge(); b.text = .failure(.unexpectedPage)
+        var now = noon
+        let m = make(b, now: now)
+        m.clock = { now }
+        await m.setEnabled(true)
+        XCTAssertTrue(m.state.halted)
+        b.text = .success("Current usage\n40% used\nWeekly limit\n10% used")
+        now = now.addingTimeInterval(300)
+        await m.recreateWindow()
+        XCTAssertEqual(b.closed, 1)
+        XCTAssertEqual(b.opened, 1)
+        XCTAssertEqual(b.textReads, 2)
+        XCTAssertFalse(m.state.halted)
+        XCTAssertEqual(m.section.windows.map(\.leftPercent), [60, 90])
     }
 
     func testNotAllowedShowsDeniedTextAndHaltsUntilItExpires() async {

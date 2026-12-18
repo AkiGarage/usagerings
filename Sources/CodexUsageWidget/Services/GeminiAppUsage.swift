@@ -393,9 +393,35 @@ enum GeminiDedicatedWindow {
         guard let lastOpen else { return true }
         return now.timeIntervalSince(lastOpen) >= reopenInterval || now < lastOpen
     }
+
+    /// Chrome may retain multiple named windows across restarts. An on-screen window may
+    /// have been repurposed by the user; never reload, hide or close it as our worker.
+    /// Prefer an already-valid hidden worker over any drifted duplicate.
+    static func candidateRank(url: String?, visible: Bool) -> Int? {
+        guard !visible else { return nil }
+        guard let url else { return 3 }
+        if GeminiUsageURL.isUsagePage(url) { return 0 }
+        if GeminiUsageURL.isGemini(url) || GeminiUsageURL.isRecoverableEmptyTab(url) { return 1 }
+        return 2
+    }
+
+    /// Closes every hidden worker candidate, best first, so a retry never leaves a named duplicate
+    /// that would stop `openDedicatedWindow` from creating the replacement. Stops when none is
+    /// left, when a close fails or does not remove the window, or after `limit` windows.
+    @discardableResult
+    static func closeAll(find: () -> String?, close: (String) -> Bool, limit: Int = 8) -> Int {
+        var closed = 0, last: String?
+        while closed < limit, let id = find(), id != last, close(id) {
+            closed += 1
+            last = id
+        }
+        return closed
+    }
 }
 
-enum ChromeReadError: Error, Equatable { case notAllowed, javascriptDisabled, timedOut, failed, tabAsleep }
+enum ChromeReadError: Error, Equatable {
+    case notAllowed, javascriptDisabled, timedOut, failed, tabAsleep, unexpectedPage, authenticationRequired
+}
 
 enum GeminiUsageURL {
     static let base = "https://gemini.google.com/usage"
@@ -404,6 +430,15 @@ enum GeminiUsageURL {
         url == base || url.hasPrefix(base + "?") || url.hasPrefix(base + "#")
     }
     static func isGemini(_ url: String) -> Bool { url.hasPrefix("https://gemini.google.com/") }
+    static func isRecoverableEmptyTab(_ url: String) -> Bool {
+        url.isEmpty || url == "about:blank" || url == "chrome://newtab/" || url == "chrome-error://chromewebdata/"
+    }
+    /// Classify a redirect without logging a full URL, query, account or page content.
+    static func requiresUserAuthentication(_ url: String) -> Bool {
+        guard let parts = URLComponents(string: url), let host = parts.host?.lowercased() else { return false }
+        return host == "accounts.google.com" || host == "consent.google.com"
+            || ((host == "www.google.com" || host == "google.com") && parts.path.hasPrefix("/sorry/"))
+    }
 }
 
 /// Talks to Chrome with raw Apple events addressed to the running Chrome *process ID*, not
@@ -484,17 +519,28 @@ struct LiveChromeBridge: ChromeUsageBridge {
         guard case let .success(names) = send("core", "getd", direct: property("GNam", of: window(nil))),
               case let .success(ids) = send("core", "getd", direct: property("ID  ", of: window(nil))),
               names.numberOfItems == ids.numberOfItems, names.numberOfItems > 0 else { return nil }
+        var best: (index: Int32, id: String, rank: Int)?
         for i in 1...names.numberOfItems where GeminiDedicatedWindow.isOurs(names.atIndex(i)?.stringValue) {
             guard let id = ids.atIndex(i)?.stringValue else { continue }
-            // Re-check by ID (indexes can shift between events) and require exactly one tab.
+            // Re-check by ID (indexes can shift between events), require exactly one tab
+            // and independently establish that it is hidden before touching the window.
             let w = windowByID(id)
             guard case let .success(n) = send("core", "getd", direct: property("GNam", of: w)),
                   GeminiDedicatedWindow.isOurs(n.stringValue),
                   case let .success(tabs) = send("core", "getd", direct: property("ID  ", of: spec("CrTb", form: "indx", every, in: w))),
-                  tabs.numberOfItems == 1 else { continue }
-            return (Int32(i), id)
+                  tabs.numberOfItems == 1,
+                  case let .success(visibility) = send("core", "getd", direct: property("pvis", of: w)),
+                  [code("bool"), code("true"), code("fals")].contains(visibility.descriptorType),
+                  !visibility.booleanValue else { continue }
+            let tab = property("acTa", of: w)
+            let url: String?
+            if case let .success(value) = send("core", "getd", direct: property("URL ", of: tab)) { url = value.stringValue }
+            else { url = nil }
+            guard let rank = GeminiDedicatedWindow.candidateRank(url: url, visible: false) else { continue }
+            if let previous = best, previous.rank <= rank { continue }
+            best = (Int32(i), id, rank)
         }
-        return nil
+        return best.map { ($0.index, $0.id) }
     }
     private static func windowByID(_ id: String) -> NSAppleEventDescriptor? {
         spec("cwin", form: "ID  ", NSAppleEventDescriptor(string: id), in: nil)
@@ -570,7 +616,7 @@ struct LiveChromeBridge: ChromeUsageBridge {
             switch current {
             case let .success(text):
                 if GeminiAppUsageParser.parse(text) != .unknown { return current }
-            case .failure(.notAllowed), .failure(.javascriptDisabled), .failure(.timedOut), .failure(.failed):
+            case .failure(.notAllowed), .failure(.javascriptDisabled), .failure(.timedOut), .failure(.failed), .failure(.unexpectedPage), .failure(.authenticationRequired):
                 return current
             case .failure(.tabAsleep), nil:
                 break
@@ -587,7 +633,12 @@ struct LiveChromeBridge: ChromeUsageBridge {
         switch send("CrSu", "ExJa", direct: tab, params: ["JvSc": NSAppleEventDescriptor(string: pageScript)]) {
         case let .success(d):
             guard let json = d.stringValue, !json.isEmpty else { return .failure(.tabAsleep) }
-            return usageText(fromJSON: json) ?? .failure(.failed)
+            let parsed = usageText(fromJSON: json)
+            if parsed == nil {
+                geminiLog.notice("dedicated page changed during read; stopping this read")
+                return .failure(.unexpectedPage)
+            }
+            return parsed
         case .failure(.code(-1743)), .failure(.code(-1744)): return .failure(.notAllowed)
         case .failure(.code(12)): return .failure(.javascriptDisabled)
         case .failure(.code(-1712)): return .failure(.timedOut)
@@ -608,8 +659,13 @@ struct LiveChromeBridge: ChromeUsageBridge {
 
     func closeDedicatedWindow() async {
         await Self.onQueue(cancelled: ()) {
-            guard Self.status(ask: false) == .granted, let (_, id) = Self.findDedicated() else { return }
-            _ = Self.send("core", "clos", direct: Self.windowByID(id))
+            guard Self.status(ask: false) == .granted else { return }
+            // All named hidden workers (healthy and drifted duplicates), not just the best-ranked one.
+            let n = GeminiDedicatedWindow.closeAll(find: { Self.findDedicated()?.1 }, close: { id in
+                if case .success = Self.send("core", "clos", direct: Self.windowByID(id)) { return true }
+                return false
+            })
+            guard n > 0 else { return }
             GeminiDedicatedWindow.record(found: nil) // closed on purpose (toggle off): no status line
         }
     }
@@ -656,15 +712,34 @@ struct LiveChromeBridge: ChromeUsageBridge {
         keepBackground(w, previousFront: front)
         let tab = property("acTa", of: w)
         // Reload only when the tab is confirmed to be exactly the usage page.
-        guard case let .success(u) = send("core", "getd", direct: property("URL ", of: tab)), let url = u.stringValue else { return .failure(.failed) }
-        guard GeminiUsageURL.isUsagePage(url) else {
-            // Drifted to another Gemini page: put our own tab back. A sign-in/verification page: 不明, never auto-login.
-            if GeminiUsageURL.isGemini(url) {
-                set("URL ", of: tab, NSAppleEventDescriptor(string: GeminiUsageURL.base))
-                keepBackground(w, previousFront: front)
+        let urlResult = send("core", "getd", direct: property("URL ", of: tab))
+        switch urlResult {
+        case .failure(.code(-1743)), .failure(.code(-1744)): return .failure(.notAllowed)
+        case .failure(.code(-1712)): return .failure(.timedOut)
+        case let .failure(.code(code)):
+            geminiLog.notice("dedicated URL read failed: Apple Event code \(code, privacy: .public)")
+            return .failure(.failed)
+        case let .success(u):
+            guard let url = u.stringValue else {
+                geminiLog.notice("dedicated URL not available yet")
                 return .failure(.tabAsleep)
             }
-            return .failure(.failed)
+            guard GeminiUsageURL.isUsagePage(url) else {
+                // Only an ordinary Gemini page or a blank/error tab in our OWN verified window may be restored.
+                // Never navigate a sign-in/verification page away or touch a user's other windows.
+                if GeminiUsageURL.isGemini(url) || GeminiUsageURL.isRecoverableEmptyTab(url) {
+                    geminiLog.notice("dedicated tab drifted to Gemini or blank/error page; restoring")
+                    set("URL ", of: tab, NSAppleEventDescriptor(string: GeminiUsageURL.base))
+                    keepBackground(w, previousFront: front)
+                    return .failure(.tabAsleep)
+                }
+                if GeminiUsageURL.requiresUserAuthentication(url) {
+                    geminiLog.notice("dedicated tab requires Google sign-in or verification")
+                    return .failure(.authenticationRequired)
+                }
+                geminiLog.notice("dedicated tab redirected outside Gemini; waiting for user")
+                return .failure(.unexpectedPage)
+            }
         }
         if !freshlyOpened {
             // Only this tab of our own window is ever reloaded.
@@ -1010,9 +1085,19 @@ final class GeminiAppUsageMonitor {
 
     /// Button / menu: recreate the hidden window now, then fetch fresh numbers immediately.
     func recreateWindow() async {
-        guard isEnabled else { return }
-        await bridge.openDedicatedWindow()
-        publish(section)
+        guard active, !inFlight else { return }
+        inFlight = true
+        generation += 1
+        let gen = generation
+        bridge.invalidatePending()
+        // An explicit retry may replace our hidden worker, not any visible/user tab.
+        // Revisit the normal usage page; authentication is never automated.
+        await bridge.closeDedicatedWindow()
+        if active, gen == generation { await bridge.openDedicatedWindow() }
+        inFlight = false
+        guard active, gen == generation else { return }
+        setHalted(false)
+        publish(cachedOrUnknown(startText))
         await tick(manual: true)
     }
 
@@ -1132,8 +1217,14 @@ final class GeminiAppUsageMonitor {
         case .failure(.notAllowed):
             // Not a read failure: the automation permission is missing, so say exactly that.
             publish(cachedOrUnknown(haltText(Self.deniedText, at: now)))
-        case .failure:
-            publish(cachedOrUnknown(haltText("不明（Chrome から読めませんでした。読み取りを停止", at: now)))
+        case .failure(.authenticationRequired):
+            publish(cachedOrUnknown(haltText("不明（Googleのログインまたは本人確認が必要です。ChromeでGeminiを確認してください", at: now)))
+        case .failure(.unexpectedPage):
+            publish(cachedOrUnknown(haltText("不明（専用タブがGemini以外に移動しました。専用ウィンドウを再作成してください", at: now)))
+        case .failure(.failed):
+            // A generic Apple Event/bridge failure does not prove a verification page or missing consent.
+            // Retry at the normal bounded cadence instead of repeatedly imposing a one-hour halt.
+            publish(cachedOrUnknown("不明（Chrome の読み取りに一時失敗。次の更新で自動再試行します）"))
         case let .success(text):
             switch GeminiAppUsageParser.parse(text) {
             case .blocked:
@@ -1347,7 +1438,7 @@ final class GeminiAppUsageMonitor {
         }
         if windows.isEmpty {
             return ProviderSection(provider: .gemini, windows: [], stats: [],
-                                   failureText: "不明/要更新（前回読んだ値はリセット時刻を過ぎました。自動で最新を取得します）")
+                                   failureText: "\(reason) · 要更新（前回読んだ値はリセット時刻を過ぎました）")
         }
         let f = DateFormatter(); f.locale = Locale(identifier: "ja_JP"); f.dateFormat = "M/d HH:mm"
         var s = ProviderSection(provider: .gemini, windows: windows, stats: [],
