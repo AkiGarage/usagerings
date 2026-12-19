@@ -245,6 +245,8 @@ final class MultiUsageStore: ObservableObject {
         let merged = Self.withGemini(section, in: raw)
         rawSnapshot = merged
         snapshot = visible(merged)
+        // Keep the widget cache current; the next batch export writes it.
+        _ = widgetFeed.update(merged, targets: [.gemini], partial: true)
     }
 
     static func withGemini(_ section: ProviderSection?, in snapshot: MultiUsageSnapshot) -> MultiUsageSnapshot {

@@ -28,6 +28,12 @@ struct UsageLimit: Equatable, Sendable {
     let projectionText: String?
     let markerPercent: Double?
     var accountIndex: Int? = nil
+    /// Only live Antigravity quotas can supply a widget period. Model names omit it.
+    var antigravityPeriod: AntigravityPeriod? = nil
+    enum AntigravityPeriod: Double, CaseIterable {
+        case session = 300
+        case weekly = 10080
+    }
     /// Machine-readable reset time when the source reports one.
     var resetAt: Date? = nil
     /// Time the source actually obtained this value, including cached proxy values.

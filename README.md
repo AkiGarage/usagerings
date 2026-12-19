@@ -83,6 +83,8 @@ This optional reader supports a Linux host with Bash, GNU command-line tools, Py
 
 The optional Claude widget feed writes remaining percentages, reset times, availability and observation times by provider, window and account slot to `usagerings-widget.csv` in a local folder you choose, without account or device identifiers or network access by UsageRings for this feature.
 
+Antigravity uses `antigravity_gemini` for the shared Gemini pool and `antigravity_claude_gpt` for the shared Claude/GPT pool. Each reports `session` (5 hours) and `weekly` per account. Missing quotas are marked `unavailable`.
+
 UsageRings stores settings and display snapshots locally by default. The optional iPhone sync setting is off by default; when enabled, supported usage percentages, reset times and random device/account identifiers are sent to the user's private iCloud database. It does not send credentials, account names, logs or balances. CloudKit requires matching signing, entitlements and container configuration, which are not yet included in this build. It has no UsageRings-hosted account, analytics service, or HTTP/LAN server.
 
 Fetching current usage still requires network access: CodexBarCLI communicates with its providers, the local authenticated proxy brokers provider requests, GLM reset-ticket details contact Z.ai directly, and OpenDesign usage readings go to `amr-api.open-design.ai` with the stored control key. Enabling remote Claude monitoring adds SSH traffic to the host you configure.
