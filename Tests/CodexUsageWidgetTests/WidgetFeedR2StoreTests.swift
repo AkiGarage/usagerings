@@ -48,7 +48,6 @@ final class WidgetFeedR2StoreTests: XCTestCase {
         try await waitUntil { !store.isRefreshing && FileManager.default.fileExists(atPath: file.path) }
 
         let csv = try String(contentsOf: file, encoding: .utf8)
-        print("R2 first export after known Gemini failure:\n\(csv)", terminator: "")
         XCTAssertTrue(csv.contains("codex,session,1,80,,available,"))
         XCTAssertFalse(csv.contains("gemini,session,1,96,,available,"))
     }
