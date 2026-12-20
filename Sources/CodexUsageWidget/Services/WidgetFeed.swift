@@ -36,7 +36,7 @@ final class WidgetFeed {
     ]
     nonisolated private static let header = "provider,window,slot,remaining_percent,reset_at,status,observed_at,tone"
     private var claudePending = false
-    private let launchRows = OSAllocatedUnfairLock<(folder: String, rows: [(Date, String)])?>(initialState: nil)
+    private var launchRows: OSAllocatedUnfairLock<(folder: String, rows: [(Date, String)])?>? = .init(initialState: nil)
     private var poolRows: [WidgetFeedRow] = []
     private var history = CloudSenderState()
     private var rows: [WidgetFeedRow] = []
@@ -104,7 +104,9 @@ final class WidgetFeed {
     // Never read the display cache for providers outside this fetch.
     func update(_ snapshot: MultiUsageSnapshot, targets: Set<ProviderID>, partial: Bool, now: Date = Date()) -> [WidgetFeedRow] {
         if !partial || targets.contains(.claude) {
-            claudePending = targets.contains(.claude) && snapshot.sections.contains { $0.provider == .claude && $0.claudePending }
+            let claude = targets.contains(.claude) ? snapshot.sections.first { $0.provider == .claude } : nil
+            claudePending = claude?.claudePending == true
+            if let claude, !claude.claudePending { launchRows = nil }
         }
         let previous = rows
         let targetNames = Set(targets.map(\.rawValue))

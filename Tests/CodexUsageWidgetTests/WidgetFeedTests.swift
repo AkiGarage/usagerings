@@ -495,6 +495,70 @@ final class WidgetFeedTests: XCTestCase {
         XCTAssertTrue(csv.contains("claude,session,1,80,\(reset),available,"))
     }
 
+    func testClaudeLaunchRowsNeverReturnAfterResult() async throws {
+        for success in [true, false] {
+            let preferences = try launchPreferences()
+            let file = URL(fileURLWithPath: preferences.claudeWidgetFeedFolder).appendingPathComponent("usagerings-widget.csv")
+            try (header + savedClaude).write(to: file, atomically: true, encoding: .utf8)
+            let queue = DispatchQueue(label: "ClaudeRelaunch")
+            let feed = WidgetFeed(queue: queue)
+            let pending = MultiUsageSnapshot(sections: [MultiUsageService.claudePendingSection], codexSnapshot: nil, updatedAt: date)
+            feed.offer(pending, preferences: preferences)
+            await drain(queue)
+            XCTAssertEqual(try String(contentsOf: file, encoding: .utf8), header + savedClaude)
+
+            var window = UsageLimit(title: "5h", leftPercent: 80, resetText: "")
+            window.resetAt = Date().addingTimeInterval(3600)
+            let result = ProviderSection(provider: .claude, windows: success ? [window] : [], stats: [],
+                                         failureText: success ? nil : "timeout")
+            feed.offer(MultiUsageSnapshot(sections: [result], codexSnapshot: nil, updatedAt: Date()),
+                       preferences: preferences, targets: [.claude], partial: true)
+            await drain(queue)
+            let current = try String(contentsOf: file, encoding: .utf8)
+            XCTAssertTrue(current.contains(success ? "claude,session,1,80," : unavailableClaude))
+
+            feed.offer(pending, preferences: preferences)
+            await drain(queue)
+            XCTAssertTrue(try String(contentsOf: file, encoding: .utf8).contains("claude,session,1,,,unavailable,"))
+        }
+    }
+
+    func testClaudeCompletionBetweenFetchAndApplyWinsWithOrWithoutPreviousSnapshot() async throws {
+        for hasPrevious in [false, true] {
+            let preferences = try launchPreferences()
+            let file = URL(fileURLWithPath: preferences.claudeWidgetFeedFolder).appendingPathComponent("usagerings-widget.csv")
+            let account = ClaudeCLIAccount(label: "A", configDir: "/h/.claude-a")
+            let usage = ClaudeCLIUsage(runner: { _, _ in
+                let json = #"[{"provider":"claude","usage":{"primary":{"usedPercent":20,"windowMinutes":300}}}]"#
+                return CodexUsageService.CommandResult(terminationStatus: 0, stdout: Data(json.utf8), stderr: Data())
+            })
+            let service = MultiUsageService(commandRunner: { _ in
+                CodexUsageService.CommandResult(terminationStatus: 0, stdout: Data("[]".utf8), stderr: Data())
+            }, claudeCLI: usage)
+            let store = MultiUsageStore(service: service, snapshotURLs: [], preferences: preferences)
+            let fetched = MultiUsageSnapshot(sections: [MultiUsageService.claudePendingSection], codexSnapshot: nil, updatedAt: Date())
+            if hasPrevious { store.rawSnapshot = fetched }
+            await usage.refreshNow([account], timeZone: .current)
+            preferences.widgetFeedStatus = "callback"
+            store.applyClaudeUpdate(accounts: [account])
+            if hasPrevious {
+                for _ in 0..<100 where preferences.widgetFeedStatus == "callback" {
+                    try await Task.sleep(for: .milliseconds(10))
+                }
+                XCTAssertNil(preferences.widgetFeedStatus)
+                XCTAssertTrue(try String(contentsOf: file, encoding: .utf8).contains("claude,session,1,80,"))
+            }
+            preferences.widgetFeedStatus = "waiting"
+            store.apply(fetched, targets: [.claude], claudeAccounts: [account])
+            XCTAssertEqual(store.snapshot.sections.first { $0.provider == .claude }?.windows.first?.leftPercent, 80)
+            for _ in 0..<100 where preferences.widgetFeedStatus == "waiting" {
+                try await Task.sleep(for: .milliseconds(10))
+            }
+            XCTAssertNil(preferences.widgetFeedStatus)
+            XCTAssertTrue(try String(contentsOf: file, encoding: .utf8).contains("claude,session,1,80,,available,"))
+        }
+    }
+
     func testFailedClaudeProfilesReplacePendingPlaceholder() async {
         let feed = WidgetFeed()
         let pending = MultiUsageSnapshot(sections: [MultiUsageService.claudePendingSection], codexSnapshot: nil, updatedAt: date)

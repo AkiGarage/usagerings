@@ -106,8 +106,6 @@ final class MultiUsageStore: ObservableObject {
     private var expiryTask: Task<Void, Never>?
     private var resetTask: Task<Void, Never>?
     private var resetAttempts: [ResetKey: ResetRefreshPlanner.Attempts] = [:]
-    /// Providers the in-flight fetch covers (all when it is a regular refresh).
-    private var inFlightTargets: Set<ProviderID> = []
     private var inFlightSkipped: Set<ProviderID> = []
     private var queuedFullRefresh = false
     private var stopGeneration: UInt = 0
@@ -193,13 +191,11 @@ final class MultiUsageStore: ObservableObject {
         }
     }
 
-    /// Swap in the latest cached Claude section immediately when a background CLI probe finishes.
-    func applyClaudeUpdate(accounts: [ClaudeCLIAccount]? = nil) {
-        guard case let .live(service, _) = dataSource,
-              let claudeCLI = service.claudeUsage,
-              let raw = rawSnapshot else { return }
-        let now = Date()
-        guard let result = claudeCLI.cachedSection(accounts: accounts ?? ClaudeCLIAccountSettings.load(), now: now, timeZone: .current) else { return }
+    private func withLatestClaude(in raw: MultiUsageSnapshot, accounts: [ClaudeCLIAccount]?,
+                                  now: Date, updatedAt: Date) -> MultiUsageSnapshot? {
+        guard case let .live(service, _) = dataSource, let cli = service.claudeUsage,
+              let result = cli.cachedSection(accounts: accounts ?? ClaudeCLIAccountSettings.load(),
+                                             now: now, timeZone: .current) else { return nil }
         var updated = result.section
         if let existing = raw.sections.first(where: { $0.provider == .claude }) {
             updated.claudeProfileBlocks = existing.claudeProfileBlocks
@@ -208,8 +204,15 @@ final class MultiUsageStore: ObservableObject {
             updated.claudeProfileLabels = existing.claudeProfileLabels
         }
         let sections = MultiUsageSnapshot.ordered(raw.sections.filter { $0.provider != .claude } + [updated])
-        let merged = MultiUsageSnapshot(sections: sections, codexSnapshot: raw.codexSnapshot,
-                                        updatedAt: now, hiddenProviders: raw.hiddenProviders)
+        return MultiUsageSnapshot(sections: sections, codexSnapshot: raw.codexSnapshot,
+                                  updatedAt: updatedAt, hiddenProviders: raw.hiddenProviders)
+    }
+
+    /// Swap in the latest cached Claude section immediately when a background CLI probe finishes.
+    func applyClaudeUpdate(accounts: [ClaudeCLIAccount]? = nil) {
+        let now = Date()
+        guard let raw = rawSnapshot,
+              let merged = withLatestClaude(in: raw, accounts: accounts, now: now, updatedAt: now) else { return }
         preferences?.reconcileAccounts(in: merged)
         preferences?.reconcileProviders(in: merged)
         var displaySnapshot = Self.retainingStaleValues(in: merged, previous: raw, now: now)
@@ -330,9 +333,9 @@ final class MultiUsageStore: ObservableObject {
                 skip.subtract([.codex, .claude, .grok])
             }
             let others = targets.map { Set(ProviderID.allCases).subtracting($0) } ?? []
-            inFlightTargets = Set(ProviderID.allCases).subtracting(skip).subtracting(others)
             inFlightSkipped = skip
             let disabled = skip.union(others)
+            let fetchedTargets = Set(ProviderID.allCases).subtracting(disabled)
             let cloudDataComplete = disabled.isDisjoint(with: [.codex, .claude, .grok])
             let generation = stopGeneration
             Task {
@@ -343,7 +346,7 @@ final class MultiUsageStore: ObservableObject {
                     self.refreshIfQueued()
                     return
                 }
-                self.apply(snapshot, partial: targets != nil, cloudDataComplete: cloudDataComplete)
+                self.apply(snapshot, targets: fetchedTargets, partial: targets != nil, cloudDataComplete: cloudDataComplete)
             }
         }
     }
@@ -361,13 +364,17 @@ final class MultiUsageStore: ObservableObject {
         }
     }
 
-    private func apply(_ fetched: MultiUsageSnapshot, partial: Bool = false, cloudDataComplete: Bool = true) {
-        let targets = inFlightTargets
+    func apply(_ fetched: MultiUsageSnapshot, targets: Set<ProviderID>, partial: Bool = false,
+               cloudDataComplete: Bool = true, claudeAccounts: [ClaudeCLIAccount]? = nil) {
+        // The CLI may have finished while fetchAll was awaiting other providers.
         var snapshot = fetched
+        if targets.contains(.claude) {
+            snapshot = withLatestClaude(in: fetched, accounts: claudeAccounts, now: Date(), updatedAt: fetched.updatedAt) ?? fetched
+        }
         if partial, let previous = rawSnapshot {
             // Untouched providers keep their current sections and Codex snapshot.
             let sections = previous.sections.filter { !targets.contains($0.provider) }
-                + fetched.sections.filter { targets.contains($0.provider) }
+                + snapshot.sections.filter { targets.contains($0.provider) }
             snapshot = MultiUsageSnapshot(sections: MultiUsageSnapshot.ordered(sections),
                                           codexSnapshot: targets.contains(.codex) ? fetched.codexSnapshot : previous.codexSnapshot,
                                           updatedAt: fetched.updatedAt, hiddenProviders: previous.hiddenProviders)
@@ -392,7 +399,7 @@ final class MultiUsageStore: ObservableObject {
         if targets.contains(.codex), let codexSnapshot = snapshot.codexSnapshot {
             publish(codexSnapshot)
         }
-        resetAttempts = ResetRefreshPlanner.track(resetAttempts, sections: fetched.sections, fetched: targets,
+        resetAttempts = ResetRefreshPlanner.track(resetAttempts, sections: snapshot.sections, fetched: targets,
                                                   skipped: inFlightSkipped.union([.gemini]), now: resetClock())
         scheduleResetRefresh()
         isRefreshing = false
