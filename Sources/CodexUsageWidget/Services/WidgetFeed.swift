@@ -122,10 +122,10 @@ final class WidgetFeed {
                 }
             }
             let batch = MultiUsageSnapshot(sections: [section], codexSnapshot: nil, updatedAt: snapshot.updatedAt)
-            _ = history.makeReadings(batch, now: now, includeCachedGemini: true) { reading, observed, account in
+            _ = history.makeReadings(batch, now: now, includeCachedGemini: true) { reading, observed, account, limit in
                 var row = WidgetFeedRow(reading: reading, observedAt: observed, slot: slots[account?.index ?? 0] ?? 1)
                 if provider == .gemini {
-                    row.legacyGemini = section.geminiFeedState == .legacyCache
+                    row.legacyGemini = limit.geminiObservation == .legacy
                     current.append(row.validGeminiRow(at: now, cached: failed))
                 } else {
                     current.append(failed || account?.feedFailed == true ? row.unavailable : row)
@@ -133,7 +133,9 @@ final class WidgetFeed {
             }
             if provider == .gemini {
                 for row in old where !current.contains(where: { $0.reading.window == row.reading.window }) {
-                    current.append(row.validGeminiRow(at: now, cached: true))
+                    // The monitor alone can verify account continuity on a partial read.
+                    current.append(section.windows.isEmpty && section.isStale
+                        ? row.validGeminiRow(at: now, cached: true) : row.unavailable)
                 }
             }
             for account in accounts where failed || account.feedFailed || (provider == .gemini && current.isEmpty) {

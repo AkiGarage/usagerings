@@ -83,7 +83,7 @@ struct ClaudeProfileNotice: Equatable, Sendable, Identifiable {
 }
 
 enum GeminiFeedState: Sendable {
-    case allowed, legacyCache, blocked
+    case allowed, blocked
 }
 
 struct ProviderSection: Equatable, Sendable, Identifiable {

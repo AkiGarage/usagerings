@@ -39,11 +39,15 @@ struct UsageLimit: Equatable, Sendable {
     /// Time the source actually obtained this value, including cached proxy values.
     var observedAt: Date? = nil
 
+    enum GeminiObservation: Sendable { case current, retained, legacy }
+    var geminiObservation: GeminiObservation = .current
+
     // Observation age does not change the displayed limit's identity or values.
     static func == (lhs: Self, rhs: Self) -> Bool {
         lhs.title == rhs.title && lhs.leftPercent == rhs.leftPercent && lhs.resetText == rhs.resetText &&
         lhs.detailText == rhs.detailText && lhs.projectionText == rhs.projectionText &&
-        lhs.markerPercent == rhs.markerPercent && lhs.accountIndex == rhs.accountIndex && lhs.resetAt == rhs.resetAt
+        lhs.markerPercent == rhs.markerPercent && lhs.accountIndex == rhs.accountIndex && lhs.resetAt == rhs.resetAt &&
+        lhs.geminiObservation == rhs.geminiObservation
     }
 
     init(
