@@ -144,7 +144,7 @@ struct MultiUsageService: Sendable {
 
     static let claudePendingText = "Claude: CodexBar CLI の値を取得中"
 
-    static let claudePendingSection = ProviderSection(provider: .claude, windows: [], stats: [], failureText: claudePendingText)
+    static let claudePendingSection = ProviderSection(provider: .claude, windows: [], stats: [], failureText: claudePendingText, claudePending: true)
 
     static let hiddenText = "非表示（取得していません）"
 

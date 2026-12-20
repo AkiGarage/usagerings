@@ -217,6 +217,9 @@ final class MultiUsageStore: ObservableObject {
         rawSnapshot = displaySnapshot
         updateClaudeChoice(from: merged, now: now)
         self.snapshot = visible(displaySnapshot)
+        if let preferences {
+            widgetFeed.offer(merged, preferences: preferences, targets: [.claude], partial: true)
+        }
     }
 
     /// Sleep/wake and clock changes invalidate sleeping timers: re-plan from wall time.

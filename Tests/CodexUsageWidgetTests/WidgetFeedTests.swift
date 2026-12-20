@@ -409,6 +409,92 @@ final class WidgetFeedTests: XCTestCase {
         }
     }
 
+    private let savedClaude = """
+    claude,session,1,73,2099-01-01T00:00:00Z,available,2023-11-14T22:13:20Z,healthy
+    claude,weekly,2,15,2099-01-02T00:00:00Z,available,2023-11-13T21:10:00Z,critical
+
+    """
+    private let unavailableClaude = "claude,session,1,,,unavailable,,\n"
+
+    private func launchPreferences() throws -> PanelPreferences {
+        let suite = "ClaudeLaunch-\(UUID())"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        addTeardownBlock { defaults.removePersistentDomain(forName: suite) }
+        let preferences = PanelPreferences(defaults: defaults)
+        preferences.claudeWidgetFeedFolder = try temporaryFolder().path
+        preferences.claudeWidgetFeedEnabled = true
+        return preferences
+    }
+
+    private func launchCSV(_ contents: String?, thenFail: Bool = false) async throws -> String {
+        let preferences = try launchPreferences()
+        let file = URL(fileURLWithPath: preferences.claudeWidgetFeedFolder).appendingPathComponent("usagerings-widget.csv")
+        try contents?.write(to: file, atomically: true, encoding: .utf8)
+        let queue = DispatchQueue(label: "ClaudeLaunch")
+        let feed = WidgetFeed(queue: queue)
+        let pending = MultiUsageSnapshot(sections: [MultiUsageService.claudePendingSection], codexSnapshot: nil, updatedAt: date)
+        feed.offer(pending, preferences: preferences)
+        await drain(queue)
+        if thenFail {
+            XCTAssertEqual(try String(contentsOf: file, encoding: .utf8), contents)
+            let failed = ProviderSection(provider: .claude, windows: [], stats: [], failureText: "timeout")
+            feed.offer(MultiUsageSnapshot(sections: [failed], codexSnapshot: nil, updatedAt: date),
+                       preferences: preferences, targets: [.claude], partial: true)
+            await drain(queue)
+        }
+        return try String(contentsOf: file, encoding: .utf8)
+    }
+
+    func testClaudeLaunchPreservesValidRowsVerbatim() async throws {
+        let csv = try await launchCSV(header + savedClaude)
+        XCTAssertEqual(csv, header + savedClaude)
+    }
+
+    func testClaudeLaunchRejectsExpiredRows() async throws {
+        let csv = try await launchCSV(header + savedClaude.replacingOccurrences(of: "2099", with: "2020"))
+        XCTAssertEqual(csv, header + unavailableClaude)
+    }
+
+    func testClaudeLaunchRejectsInvalidCSV() async throws {
+        for contents in ["old,header\n" + savedClaude, header + savedClaude + "truncated\n"] {
+            let csv = try await launchCSV(contents)
+            XCTAssertEqual(csv, header + unavailableClaude)
+        }
+    }
+
+    func testClaudeLaunchWithoutFile() async throws {
+        let csv = try await launchCSV(nil)
+        XCTAssertEqual(csv, header + unavailableClaude)
+    }
+
+    func testClaudeLaunchFailureReplacesSavedRows() async throws {
+        let csv = try await launchCSV(header + savedClaude, thenFail: true)
+        XCTAssertEqual(csv, header + unavailableClaude)
+    }
+
+    func testClaudeLaunchCallbackWritesWithoutTimer() async throws {
+        let preferences = try launchPreferences()
+        let file = URL(fileURLWithPath: preferences.claudeWidgetFeedFolder).appendingPathComponent("usagerings-widget.csv")
+        let account = ClaudeCLIAccount(label: "A", configDir: "/h/.claude-a")
+        let reset = ISO8601DateFormatter().string(from: Date().addingTimeInterval(3600))
+        let usage = ClaudeCLIUsage(runner: { _, _ in
+            let json = #"[{"provider":"claude","usage":{"primary":{"usedPercent":20,"windowMinutes":300,"resetsAt":"\#(reset)"}}}]"#
+            return CodexUsageService.CommandResult(terminationStatus: 0, stdout: Data(json.utf8), stderr: Data())
+        })
+        await usage.refreshNow([account], timeZone: .current, now: { Date() })
+        let service = MultiUsageService(commandRunner: { _ in
+            CodexUsageService.CommandResult(terminationStatus: 0, stdout: Data("[]".utf8), stderr: Data())
+        }, claudeCLI: usage)
+        let store = MultiUsageStore(service: service, snapshotURLs: [], preferences: preferences)
+        store.rawSnapshot = MultiUsageSnapshot(sections: [MultiUsageService.claudePendingSection], codexSnapshot: nil, updatedAt: date)
+        store.applyClaudeUpdate(accounts: [account])
+        for _ in 0..<100 where !FileManager.default.fileExists(atPath: file.path) {
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        let csv = try String(contentsOf: file, encoding: .utf8)
+        XCTAssertTrue(csv.contains("claude,session,1,80,\(reset),available,"))
+    }
+
     func testFailedClaudeProfilesReplacePendingPlaceholder() async {
         let feed = WidgetFeed()
         let pending = MultiUsageSnapshot(sections: [MultiUsageService.claudePendingSection], codexSnapshot: nil, updatedAt: date)
