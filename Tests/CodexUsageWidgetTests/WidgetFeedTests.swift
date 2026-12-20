@@ -559,6 +559,73 @@ final class WidgetFeedTests: XCTestCase {
         }
     }
 
+    private func claudeStore(_ preferences: PanelPreferences, accounts: [ClaudeCLIAccount]) async -> MultiUsageStore {
+        struct Remote: ClaudeRateLimitRemote {
+            func lines() async -> [String] { [] }
+            func failureText() async -> String? { "remote B unavailable" }
+        }
+        let usage = ClaudeCLIUsage(runner: { _, env in
+            let used = env?["CLAUDE_CONFIG_DIR"] == "/h/.claude-a" ? 20 : 60
+            let json = #"[{"provider":"claude","usage":{"primary":{"usedPercent":\#(used),"windowMinutes":300}}}]"#
+            return CodexUsageService.CommandResult(terminationStatus: 0, stdout: Data(json.utf8), stderr: Data())
+        })
+        await usage.refreshNow(accounts, timeZone: .current)
+        let service = MultiUsageService(commandRunner: { _ in
+            CodexUsageService.CommandResult(terminationStatus: 0, stdout: Data("[]".utf8), stderr: Data())
+        }, claudeRateLimitMonitor: ClaudeRateLimitMonitor(accounts: [:], remote: Remote()), claudeCLI: usage)
+        let store = MultiUsageStore(service: service, snapshotURLs: [], preferences: preferences)
+        store.claudeProfileMasks = { [:] }
+        return store
+    }
+
+    func testClaudeRefreshKeepsFetchOrderWhenSettingsChangeBeforeApply() async throws {
+        let preferences = try launchPreferences()
+        preferences.setProviderVisible(true, for: .claude)
+        let a = ClaudeCLIAccount(label: "A", configDir: "/h/.claude-a")
+        let b = ClaudeCLIAccount(label: "B", configDir: "/h/.claude-b")
+        ClaudeCLIAccountSettings.save([a, b], defaults: preferences.defaults)
+        preferences.claudeWidgetFeedEnabled = false
+        let store = await claudeStore(preferences, accounts: [a, b])
+        store.refresh(only: [.claude])
+        ClaudeCLIAccountSettings.save([b, a], defaults: preferences.defaults)
+        for _ in 0..<200 where store.isRefreshing { try await Task.sleep(for: .milliseconds(10)) }
+        let section = try XCTUnwrap(store.snapshot.sections.first { $0.provider == .claude })
+        let notice = try XCTUnwrap(section.claudeProfileNotices.first)
+        XCTAssertEqual(notice.failureText, "remote B unavailable")
+        XCTAssertEqual(section.windows.first { $0.accountIndex == notice.profile }?.leftPercent, 40)
+    }
+
+    func testHiddenClaudeIgnoresLateCallbackAfterBatchDropsRows() async throws {
+        let preferences = try launchPreferences()
+        let account = ClaudeCLIAccount(label: "A", configDir: "/h/.claude-a")
+        let store = await claudeStore(preferences, accounts: [account])
+        let empty = MultiUsageSnapshot(sections: [], codexSnapshot: nil, updatedAt: Date())
+        let file = URL(fileURLWithPath: preferences.claudeWidgetFeedFolder).appendingPathComponent("usagerings-widget.csv")
+        func batchCSV(targets: Set<ProviderID>, partial: Bool = false) async throws -> String {
+            preferences.widgetFeedStatus = "waiting"
+            store.apply(empty, targets: targets, partial: partial, claudeAccounts: [account])
+            for _ in 0..<100 where preferences.widgetFeedStatus == "waiting" {
+                try await Task.sleep(for: .milliseconds(10))
+            }
+            XCTAssertNil(preferences.widgetFeedStatus)
+            return try String(contentsOf: file, encoding: .utf8)
+        }
+        preferences.setProviderVisible(true, for: .claude)
+        let initial = try await batchCSV(targets: [.claude])
+        XCTAssertTrue(initial.contains("claude,session,1,80,"))
+        XCTAssertEqual(store.snapshot.sections.first?.windows.first?.leftPercent, 80)
+        preferences.setProviderVisible(false, for: .claude)
+        let hidden = try await batchCSV(targets: [.codex])
+        XCTAssertEqual(hidden, header)
+        let before = store.rawSnapshot
+        store.applyClaudeUpdate(accounts: [account])
+        XCTAssertEqual(store.rawSnapshot, before)
+        XCTAssertTrue(store.snapshot.sections.isEmpty)
+        // A later partial export retains any Claude rows the callback inserted.
+        let after = try await batchCSV(targets: [.codex], partial: true)
+        XCTAssertEqual(after, header)
+    }
+
     func testFailedClaudeProfilesReplacePendingPlaceholder() async {
         let feed = WidgetFeed()
         let pending = MultiUsageSnapshot(sections: [MultiUsageService.claudePendingSection], codexSnapshot: nil, updatedAt: date)

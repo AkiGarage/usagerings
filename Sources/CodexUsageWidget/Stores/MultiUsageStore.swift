@@ -191,10 +191,14 @@ final class MultiUsageStore: ObservableObject {
         }
     }
 
+    private var configuredClaudeAccounts: [ClaudeCLIAccount] {
+        ClaudeCLIAccountSettings.load(defaults: preferences?.defaults ?? .standard)
+    }
+
     private func withLatestClaude(in raw: MultiUsageSnapshot, accounts: [ClaudeCLIAccount]?,
                                   now: Date, updatedAt: Date) -> MultiUsageSnapshot? {
         guard case let .live(service, _) = dataSource, let cli = service.claudeUsage,
-              let result = cli.cachedSection(accounts: accounts ?? ClaudeCLIAccountSettings.load(),
+              let result = cli.cachedSection(accounts: accounts ?? configuredClaudeAccounts,
                                              now: now, timeZone: .current) else { return nil }
         var updated = result.section
         if let existing = raw.sections.first(where: { $0.provider == .claude }) {
@@ -211,7 +215,7 @@ final class MultiUsageStore: ObservableObject {
     /// Swap in the latest cached Claude section immediately when a background CLI probe finishes.
     func applyClaudeUpdate(accounts: [ClaudeCLIAccount]? = nil) {
         let now = Date()
-        guard let raw = rawSnapshot,
+        guard preferences?.disabledProviders.contains(.claude) != true, let raw = rawSnapshot,
               let merged = withLatestClaude(in: raw, accounts: accounts, now: now, updatedAt: now) else { return }
         preferences?.reconcileAccounts(in: merged)
         preferences?.reconcileProviders(in: merged)
@@ -337,16 +341,19 @@ final class MultiUsageStore: ObservableObject {
             let disabled = skip.union(others)
             let fetchedTargets = Set(ProviderID.allCases).subtracting(disabled)
             let cloudDataComplete = disabled.isDisjoint(with: [.codex, .claude, .grok])
+            // Profile notices and CLI windows must use the same slot order throughout this fetch.
+            let claudeAccounts = disabled.contains(.claude) ? [] : configuredClaudeAccounts
             let generation = stopGeneration
             Task {
-                let snapshot = await service.fetchAll(disabled: disabled)
+                let snapshot = await service.fetchAll(disabled: disabled, claudeAccounts: claudeAccounts)
                 guard generation == self.stopGeneration else {
                     // Only a full request made after stop() may restart the store.
                     self.isRefreshing = false
                     self.refreshIfQueued()
                     return
                 }
-                self.apply(snapshot, targets: fetchedTargets, partial: targets != nil, cloudDataComplete: cloudDataComplete)
+                self.apply(snapshot, targets: fetchedTargets, partial: targets != nil,
+                           cloudDataComplete: cloudDataComplete, claudeAccounts: claudeAccounts)
             }
         }
     }
