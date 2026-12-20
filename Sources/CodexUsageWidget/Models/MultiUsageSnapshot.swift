@@ -82,6 +82,10 @@ struct ClaudeProfileNotice: Equatable, Sendable, Identifiable {
     var name: String { "Claude logs \(label ?? ProviderSection.accountSuffix(profile))" }
 }
 
+enum GeminiFeedState: Sendable {
+    case allowed, blocked
+}
+
 struct ProviderSection: Equatable, Sendable, Identifiable {
     let provider: ProviderID
     var windows: [UsageLimit]
@@ -102,6 +106,7 @@ struct ProviderSection: Equatable, Sendable, Identifiable {
     var isStale = false
     var failureReason: UsageFailureReason? = nil
     var allowsAccountWindowFallback = true
+    var geminiFeedState: GeminiFeedState = .allowed
 
     var claudeProfileNotices: [ClaudeProfileNotice] {
         var profiles = Set(claudeProfileBlocks.keys)

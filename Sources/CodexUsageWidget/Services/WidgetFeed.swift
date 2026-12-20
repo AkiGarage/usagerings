@@ -4,6 +4,21 @@ struct WidgetFeedRow {
     let reading: CloudReading
     let observedAt: Date?
     var slot: Int
+    var legacyGemini = false
+
+    var geminiExpiry: Date? {
+        guard reading.provider == ProviderID.gemini.rawValue, reading.remainingPercent != nil, let observedAt else { return nil }
+        let staleAt = observedAt.addingTimeInterval(GeminiReadPolicy.staleAfter)
+        guard let reset = reading.resetAt else { return staleAt }
+        return legacyGemini ? min(reset, staleAt) : reset
+    }
+
+    // A batch refresh must never advance Gemini's independently observed timestamp.
+    func validGeminiRow(at now: Date, cached: Bool) -> Self {
+        guard let observedAt, observedAt <= now, let expiry = geminiExpiry, expiry > now,
+              !cached || reading.resetAt != nil else { return unavailable }
+        return self
+    }
 
     var unavailable: Self {
         Self(reading: CloudReading(provider: reading.provider, accountID: reading.accountID, window: reading.window,
@@ -22,6 +37,14 @@ final class WidgetFeed {
     private var history = CloudSenderState()
     private var rows: [WidgetFeedRow] = []
     private let queue: DispatchQueue
+    private var geminiExpiryTask: Task<Void, Never>?
+
+    deinit { geminiExpiryTask?.cancel() }
+
+    func cancelGeminiExpiry() {
+        geminiExpiryTask?.cancel()
+        geminiExpiryTask = nil
+    }
 
     init(queue: DispatchQueue = DispatchQueue(label: "UsageRings.WidgetFeed", qos: .utility)) {
         self.queue = queue
@@ -30,11 +53,25 @@ final class WidgetFeed {
     func offer(_ snapshot: MultiUsageSnapshot, preferences: PanelPreferences,
                targets: Set<ProviderID> = WidgetFeed.providers, partial: Bool = false) {
         // A partial export after re-enabling must reflect failures while disabled.
-        let rows = update(snapshot, targets: targets, partial: partial)
+        _ = update(snapshot, targets: targets, partial: partial)
+        writeCurrentRows(preferences)
+    }
+
+    private func writeCurrentRows(_ preferences: PanelPreferences) {
+        cancelGeminiExpiry()
         guard preferences.claudeWidgetFeedEnabled else { return }
+        let rows = rows + poolRows
         let folder = preferences.claudeWidgetFeedFolder
         let generation = preferences.feedGeneration
         let token = generation.withLock { $0 }
+        if let expiry = rows.compactMap(\.geminiExpiry).min() {
+            geminiExpiryTask = Task { [weak self, weak preferences] in
+                try? await Task.sleep(for: .seconds(max(0, expiry.timeIntervalSinceNow)), tolerance: .milliseconds(50))
+                guard !Task.isCancelled, let self, let preferences, generation.withLock({ $0 == token }) else { return }
+                self.expireGeminiRows(at: Date())
+                self.writeCurrentRows(preferences)
+            }
+        }
         queue.async {
             guard generation.withLock({ $0 == token }) else { return }
             let status = Self.write(rows, folder: folder)
@@ -45,12 +82,20 @@ final class WidgetFeed {
         }
     }
 
+    private func expireGeminiRows(at now: Date) {
+        for index in rows.indices where rows[index].reading.provider == ProviderID.gemini.rawValue {
+            rows[index] = rows[index].validGeminiRow(at: now, cached: false)
+        }
+    }
+
     // Never read the display cache for providers outside this fetch.
-    func update(_ snapshot: MultiUsageSnapshot, targets: Set<ProviderID>, partial: Bool) -> [WidgetFeedRow] {
+    func update(_ snapshot: MultiUsageSnapshot, targets: Set<ProviderID>, partial: Bool, now: Date = Date()) -> [WidgetFeedRow] {
         let previous = rows
         let targetNames = Set(targets.map(\.rawValue))
         rows = partial ? previous.filter { !targetNames.contains($0.reading.provider) } : []
-        let now = Date()
+        if partial && !targets.contains(.gemini) {
+            expireGeminiRows(at: now)
+        }
         for var section in snapshot.sections where targets.contains(section.provider)
             && CloudSenderState.syncedProviders.contains(section.provider) {
             let provider = section.provider
@@ -62,7 +107,7 @@ final class WidgetFeed {
                 !account.feedFailed && section.windows.contains { ($0.accountIndex ?? 0) == account.index }
             }
             let failed = section.isStale || (!hasSuccess && (section.failureText != nil || section.failureReason != nil))
-            if failed && section.accounts.isEmpty && !old.isEmpty {
+            if provider != .gemini && failed && section.accounts.isEmpty && !old.isEmpty {
                 rows += old.map(\.unavailable)
                 continue
             }
@@ -77,13 +122,21 @@ final class WidgetFeed {
                 }
             }
             let batch = MultiUsageSnapshot(sections: [section], codexSnapshot: nil, updatedAt: snapshot.updatedAt)
-            _ = history.makeReadings(batch, now: now) { reading, observed, account in
-                let row = WidgetFeedRow(reading: reading, observedAt: observed, slot: slots[account?.index ?? 0] ?? 1)
-                current.append(failed || account?.feedFailed == true ? row.unavailable : row)
+            _ = history.makeReadings(batch, now: now, includeCachedGemini: true) { reading, observed, account, limit in
+                var row = WidgetFeedRow(reading: reading, observedAt: observed, slot: slots[account?.index ?? 0] ?? 1)
+                if provider == .gemini {
+                    row.legacyGemini = limit.geminiObservation == .legacy
+                    current.append(row.validGeminiRow(at: now, cached: failed))
+                } else {
+                    current.append(failed || account?.feedFailed == true ? row.unavailable : row)
+                }
             }
-            if current.isEmpty && !old.isEmpty && provider == .gemini {
-                rows += old.map(\.unavailable)
-                continue
+            if provider == .gemini {
+                for row in old where !current.contains(where: { $0.reading.window == row.reading.window }) {
+                    // The monitor alone can verify account continuity on a partial read.
+                    current.append(section.windows.isEmpty && section.isStale
+                        ? row.validGeminiRow(at: now, cached: true) : row.unavailable)
+                }
             }
             for account in accounts where failed || account.feedFailed || (provider == .gemini && current.isEmpty) {
                 let stableID = account.id.flatMap { $0.stableForCloud ? $0 : nil }
@@ -103,6 +156,9 @@ final class WidgetFeed {
                         return row
                     }
                 }
+            }
+            if provider == .gemini && section.geminiFeedState == .blocked {
+                current = current.map(\.unavailable)
             }
             rows += current
         }

@@ -82,6 +82,19 @@ enum GeminiAppUsageParser {
         return .reading(reading)
     }
 
+    // Use only a single explicit account label in the text already returned by the usage page.
+    // A tab ID, a Google slot number and an arbitrary address in page text cannot identify an account.
+    static func accountID(in text: String, defaults: UserDefaults) -> AccountID? {
+        let labels = normalize(text).components(separatedBy: .newlines)
+            .map { $0.trimmingCharacters(in: .whitespaces) }
+            .filter { $0.hasPrefix("Google Account:") || $0.hasPrefix("Google アカウント:") }
+        guard labels.count == 1, let label = labels.first, label.count <= 320,
+              let range = label.range(of: #"(?<=\()[^\s()@]+@[^\s()@]+\.[^\s()@]+(?=\)$)"#, options: .regularExpression),
+              label.filter({ $0 == "@" }).count == 1 else { return nil }
+        return AccountID(provider: .gemini, source: "email", value: String(label[range]),
+                         salt: AccountIdentitySalt.load(defaults: defaults))
+    }
+
     static let barMarker = "@@bar "
     /// Added by the bridge only: when the tab's page was loaded (unix seconds).
     static let loadedMarker = "@@loaded "
@@ -276,7 +289,7 @@ enum GeminiReadPolicy {
     static let manualMinGap: TimeInterval = 20
     /// A shown value older than this (no reads because the Mac was idle or asleep) is marked stale.
     static let staleAfter: TimeInterval = 10 * 60
-    /// No reads once the Mac has had no keyboard/mouse input for 15 minutes.
+    /// After 15 minutes without input, only the opt-in widget may refresh an existing worker.
     static let idleLimit: TimeInterval = 15 * 60
     /// Page loaded longer ago than this: its numbers may be old (only relevant for a non-dedicated tab).
     static let pageOldAfter: TimeInterval = 30 * 60
@@ -293,6 +306,7 @@ enum GeminiReadPolicy {
         var geminiRecentlyActive = false
         /// True for an explicit Refresh click by the user.
         var manualRefresh = false
+        var widgetFeedEnabled = false
     }
 
     struct State: Equatable {
@@ -308,13 +322,15 @@ enum GeminiReadPolicy {
     }
 
     /// Returns the required monotonic spacing if a read should happen now, or nil if no read is due.
-    /// Safety gates (halt backoff, screen sleep, idle) always apply; quiet hours are not needed
-    /// because screenAsleep and idleLimit already stop reads whenever the user is away or asleep.
+    /// Halt and screen sleep block all reads. Idle widget reads use only the quiet cadence.
     static func requiredSpacing(_ state: State, _ s: Signals) -> TimeInterval? {
-        guard !haltBlocking(state, now: s.now), !s.screenAsleep, s.idleSeconds < idleLimit else { return nil }
+        guard !haltBlocking(state, now: s.now), !s.screenAsleep else { return nil }
         let cadence = s.geminiRecentlyActive ? activeInterval : interval
         let targetSpacing: TimeInterval
-        if s.manualRefresh {
+        if s.idleSeconds >= idleLimit {
+            guard s.widgetFeedEnabled else { return nil }
+            targetSpacing = interval
+        } else if s.manualRefresh {
             targetSpacing = manualMinGap
         } else if isResetDue(state, now: s.now) {
             targetSpacing = resetRetryGaps[min(state.resetRetryCount, resetRetryGaps.count - 1)]
@@ -353,7 +369,7 @@ protocol ChromeUsageBridge: Sendable {
     func automationStatus(ask: Bool) async -> ChromeAutomationStatus
     func activeTabURL() async -> String?
     /// innerText of an already-open https://gemini.google.com/usage tab, nil if none.
-    func usageTabText() async -> Result<String, ChromeReadError>?
+    func usageTabText(existingWorkerOnly: Bool) async -> Result<String, ChromeReadError>?
     /// Drop every queued, not yet started Chrome request (menu toggle-off).
     func invalidatePending()
     /// Close only UsageRings' own hidden Chrome window (menu toggle-off). Never any other window.
@@ -394,6 +410,37 @@ enum GeminiDedicatedWindow {
         return now.timeIntervalSince(lastOpen) >= reopenInterval || now < lastOpen
     }
 
+    struct FocusGuard {
+        private(set) var original: pid_t?
+
+        init(original: pid_t?) { self.original = original }
+
+        mutating func observe(front: pid_t?, chrome: pid_t?, elapsed: TimeInterval, idle: TimeInterval) {
+            guard let front, let chrome, front == original || front == chrome, idle > elapsed else {
+                original = nil
+                return
+            }
+        }
+
+        func mayRestore(front: pid_t?, chrome: pid_t?, workerSurfaced: Bool) -> Bool {
+            guard let original, let chrome else { return false }
+            return workerSurfaced && original != chrome && front == chrome
+        }
+    }
+
+    struct Worker: Equatable {
+        let windowID: String
+        let tabID: String
+
+        func closeIfUnchanged(current: Worker?, closeTab: (Worker) -> Bool) -> Bool {
+            current == self && closeTab(self)
+        }
+
+        func mayReload(current: Worker?, url: String?) -> Bool {
+            current == self && url.map(GeminiUsageURL.isUsagePage) == true
+        }
+    }
+
     /// Chrome may retain multiple named windows across restarts. An on-screen window may
     /// have been repurposed by the user; never reload, hide or close it as our worker.
     /// Prefer an already-valid hidden worker over any drifted duplicate.
@@ -409,8 +456,8 @@ enum GeminiDedicatedWindow {
     /// that would stop `openDedicatedWindow` from creating the replacement. Stops when none is
     /// left, when a close fails or does not remove the window, or after `limit` windows.
     @discardableResult
-    static func closeAll(find: () -> String?, close: (String) -> Bool, limit: Int = 8) -> Int {
-        var closed = 0, last: String?
+    static func closeAll<ID: Equatable>(find: () -> ID?, close: (ID) -> Bool, limit: Int = 8) -> Int {
+        var closed = 0, last: ID?
         while closed < limit, let id = find(), id != last, close(id) {
             closed += 1
             last = id
@@ -505,43 +552,57 @@ struct LiveChromeBridge: ChromeUsageBridge {
         }
     }
 
-    /// Aki is at the Mac: awake screen and recent input. Chrome need not be in front.
-    private static func userPresent() -> Bool {
+    private static func canRead(existingWorkerOnly: Bool) -> Bool {
         let anyInput = CGEventType(rawValue: ~0)!
         return CGDisplayIsAsleep(CGMainDisplayID()) == 0
-            && CGEventSource.secondsSinceLastEventType(.combinedSessionState, eventType: anyInput) < GeminiReadPolicy.idleLimit
+            && (existingWorkerOnly || CGEventSource.secondsSinceLastEventType(.combinedSessionState, eventType: anyInput) < GeminiReadPolicy.idleLimit)
     }
 
     func invalidatePending() { Self.epoch.withLock { $0 += 1 } }
 
-    /// (window index, window id) of our own window, by its given name only.
-    private static func findDedicated() -> (Int32, String)? {
+    private typealias Worker = GeminiDedicatedWindow.Worker
+
+    // Resolve once by ID. Never follow the window's active tab between Apple events.
+    private static func namedSingleTabWorker(_ id: String) -> Worker? {
+        guard let w = windowByID(id),
+              case let .success(n) = send("core", "getd", direct: property("GNam", of: w)),
+              GeminiDedicatedWindow.isOurs(n.stringValue),
+              case let .success(tabs) = send("core", "getd", direct: property("ID  ", of: spec("CrTb", form: "indx", every, in: w))),
+              tabs.numberOfItems == 1, let tabID = tabs.atIndex(1)?.stringValue, !tabID.isEmpty else { return nil }
+        return Worker(windowID: id, tabID: tabID)
+    }
+
+    private static func verifiedWorker(_ id: String) -> Worker? {
+        guard let worker = namedSingleTabWorker(id), let w = windowByID(id),
+              case let .success(visibility) = send("core", "getd", direct: property("pvis", of: w)),
+              [code("bool"), code("true"), code("fals")].contains(visibility.descriptorType),
+              !visibility.booleanValue else { return nil }
+        return worker
+    }
+
+    private static func workerTab(_ worker: Worker) -> NSAppleEventDescriptor? {
+        guard let w = windowByID(worker.windowID) else { return nil }
+        return spec("CrTb", form: "ID  ", NSAppleEventDescriptor(string: worker.tabID), in: w)
+    }
+
+    private static func findDedicated() -> Worker? {
         guard case let .success(names) = send("core", "getd", direct: property("GNam", of: window(nil))),
               case let .success(ids) = send("core", "getd", direct: property("ID  ", of: window(nil))),
               names.numberOfItems == ids.numberOfItems, names.numberOfItems > 0 else { return nil }
-        var best: (index: Int32, id: String, rank: Int)?
+        var best: (worker: Worker, rank: Int)?
         for i in 1...names.numberOfItems where GeminiDedicatedWindow.isOurs(names.atIndex(i)?.stringValue) {
-            guard let id = ids.atIndex(i)?.stringValue else { continue }
-            // Re-check by ID (indexes can shift between events), require exactly one tab
-            // and independently establish that it is hidden before touching the window.
-            let w = windowByID(id)
-            guard case let .success(n) = send("core", "getd", direct: property("GNam", of: w)),
-                  GeminiDedicatedWindow.isOurs(n.stringValue),
-                  case let .success(tabs) = send("core", "getd", direct: property("ID  ", of: spec("CrTb", form: "indx", every, in: w))),
-                  tabs.numberOfItems == 1,
-                  case let .success(visibility) = send("core", "getd", direct: property("pvis", of: w)),
-                  [code("bool"), code("true"), code("fals")].contains(visibility.descriptorType),
-                  !visibility.booleanValue else { continue }
-            let tab = property("acTa", of: w)
+            guard let id = ids.atIndex(i)?.stringValue, let worker = verifiedWorker(id),
+                  let tab = workerTab(worker) else { continue }
             let url: String?
             if case let .success(value) = send("core", "getd", direct: property("URL ", of: tab)) { url = value.stringValue }
             else { url = nil }
             guard let rank = GeminiDedicatedWindow.candidateRank(url: url, visible: false) else { continue }
             if let previous = best, previous.rank <= rank { continue }
-            best = (Int32(i), id, rank)
+            best = (worker, rank)
         }
-        return best.map { ($0.index, $0.id) }
+        return best?.worker
     }
+
     private static func windowByID(_ id: String) -> NSAppleEventDescriptor? {
         spec("cwin", form: "ID  ", NSAppleEventDescriptor(string: id), in: nil)
     }
@@ -549,52 +610,58 @@ struct LiveChromeBridge: ChromeUsageBridge {
         _ = send("core", "setd", direct: property(p, of: c), params: ["data": v])
     }
 
-    /// Keep our background window hidden and immediately restore focus if Chrome surfaced.
-    private static func keepBackground(_ w: NSAppleEventDescriptor?, previousFront: NSRunningApplication?) {
-        hideIfVisible(w)
-        if let previousFront, previousFront.bundleIdentifier != bundleID,
-           NSWorkspace.shared.frontmostApplication?.bundleIdentifier == bundleID {
-            previousFront.activate()
+    // One focus decision for the whole operation. Any input or switch to another
+    // application permanently disarms restoration, even if Chrome appears again.
+    private final class BackgroundFocus {
+        let previous = NSWorkspace.shared.frontmostApplication
+        let started = ProcessInfo.processInfo.systemUptime
+        private lazy var guardState = GeminiDedicatedWindow.FocusGuard(original: previous?.processIdentifier)
+
+        func observe(workerSurfaced: Bool = false) {
+            let front = NSWorkspace.shared.frontmostApplication?.processIdentifier
+            let chrome = session.target?.pid
+            let idle = CGEventSource.secondsSinceLastEventType(.combinedSessionState, eventType: CGEventType(rawValue: ~0)!)
+            guardState.observe(front: front, chrome: chrome, elapsed: ProcessInfo.processInfo.systemUptime - started, idle: idle)
+            if previous?.bundleIdentifier != bundleID, guardState.mayRestore(front: front, chrome: chrome, workerSurfaced: workerSurfaced) {
+                previous?.activate()
+            }
         }
     }
 
-    /// Creates the hidden window once and returns its window ID on success.
-    /// Chrome is never activated by us; if it takes the front anyway, the previous frontmost
-    /// app is given the front back immediately on every polling step.
+    private static func keepBackground(_ w: NSAppleEventDescriptor, focus: BackgroundFocus, worker: Worker? = nil) {
+        focus.observe()
+        guard case let .success(v) = send("core", "getd", direct: property("pvis", of: w)), v.booleanValue else { return }
+        if let worker, namedSingleTabWorker(worker.windowID) != worker { return }
+        set("pvis", of: w, NSAppleEventDescriptor(boolean: false))
+        focus.observe(workerSurfaced: true)
+    }
+
+    /// Creates the hidden window once and returns its window and tab IDs on success.
+    /// Never activate Chrome. Restore focus only if the worker surfaced without user input.
     @discardableResult
     private static func openDedicated(alive: () -> Bool = { true },
-                                      previousFront: NSRunningApplication? = NSWorkspace.shared.frontmostApplication) -> String? {
+                                      focus: BackgroundFocus = BackgroundFocus()) -> Worker? {
+        focus.observe()
         let made = send("core", "crel", direct: .null(), params: ["kocl": NSAppleEventDescriptor(typeCode: code("cwin"))])
-        defer { keepBackground(nil, previousFront: previousFront) }
-        geminiLog.notice("dedicated open: front before=\(previousFront?.localizedName ?? "?", privacy: .public) after-make=\(frontName(), privacy: .public)")
+        geminiLog.notice("dedicated open: front before=\(focus.previous?.localizedName ?? "?", privacy: .public) after-make=\(frontName(), privacy: .public)")
         guard case let .success(w) = made, w.descriptorType != code("null") else { return nil }
-        keepBackground(w, previousFront: previousFront)
+        keepBackground(w, focus: focus)
         set("GNam", of: w, NSAppleEventDescriptor(string: GeminiDedicatedWindow.name))
-        // Unnamed it could never be found again: close this window we just made instead of leaking it.
-        guard case let .success(n) = send("core", "getd", direct: property("GNam", of: w)), n.stringValue == GeminiDedicatedWindow.name,
-              case let .success(idDesc) = send("core", "getd", direct: property("ID  ", of: w)),
-              let id = idDesc.stringValue, !id.isEmpty else {
-            _ = send("core", "clos", direct: w); return nil
-        }
-        let tab = property("acTa", of: w)
+        // Never close an unverifiable window. Another tab may already have joined it.
+        guard case let .success(idDesc) = send("core", "getd", direct: property("ID  ", of: w)),
+              let id = idDesc.stringValue, !id.isEmpty,
+              let worker = verifiedWorker(id), let tab = workerTab(worker), alive() else { return nil }
         set("URL ", of: tab, NSAppleEventDescriptor(string: GeminiUsageURL.base))
-        keepBackground(w, previousFront: previousFront)
+        keepBackground(w, focus: focus, worker: worker)
         // Chrome re-shows a hidden window when navigation commits; re-hide immediately on every step.
         for _ in 0..<60 {
-            guard alive() else { keepBackground(w, previousFront: previousFront); return nil }
+            guard alive() else { keepBackground(w, focus: focus, worker: worker); return nil }
             Thread.sleep(forTimeInterval: 0.25)
-            keepBackground(w, previousFront: previousFront)
+            keepBackground(w, focus: focus, worker: worker)
             if case let .success(l) = send("core", "getd", direct: property("ldng", of: tab)), !l.booleanValue { break }
         }
-        keepBackground(w, previousFront: previousFront)
-        return id
-    }
-
-    private static func hideIfVisible(_ w: NSAppleEventDescriptor?) {
-        guard let w else { return }
-        if case let .success(v) = send("core", "getd", direct: property("pvis", of: w)), v.booleanValue {
-            set("pvis", of: w, NSAppleEventDescriptor(boolean: false))
-        }
+        keepBackground(w, focus: focus, worker: worker)
+        return worker
     }
 
     /// Wait for the SPA usage numbers to render (up to 12 s) instead of a fixed 3 s sleep,
@@ -661,9 +728,12 @@ struct LiveChromeBridge: ChromeUsageBridge {
         await Self.onQueue(cancelled: ()) {
             guard Self.status(ask: false) == .granted else { return }
             // All named hidden workers (healthy and drifted duplicates), not just the best-ranked one.
-            let n = GeminiDedicatedWindow.closeAll(find: { Self.findDedicated()?.1 }, close: { id in
-                if case .success = Self.send("core", "clos", direct: Self.windowByID(id)) { return true }
-                return false
+            let n = GeminiDedicatedWindow.closeAll(find: Self.findDedicated, close: { worker in
+                // Close the pinned tab only. Even a last-moment addition survives.
+                worker.closeIfUnchanged(current: Self.verifiedWorker(worker.windowID)) { pinned in
+                    guard let tab = Self.workerTab(pinned), case .success = Self.send("core", "clos", direct: tab) else { return false }
+                    return true
+                }
             })
             guard n > 0 else { return }
             GeminiDedicatedWindow.record(found: nil) // closed on purpose (toggle off): no status line
@@ -671,23 +741,27 @@ struct LiveChromeBridge: ChromeUsageBridge {
     }
 
     /// Reload (or freshly open) + read our own quiet background window's tab.
-    /// nil: no own window (caller falls back to a read-only scan of any open usage tab).
-    private static func readDedicated(alive: () -> Bool) -> Result<String, ChromeReadError>? {
+    /// Only non-idle reads may fall back to scanning open usage tabs.
+    private static func readDedicated(alive: () -> Bool, existingWorkerOnly: Bool) -> Result<String, ChromeReadError>? {
         let before = frontName()
-        let r = readDedicatedInner(alive: alive)
+        let r = readDedicatedInner(alive: alive, existingWorkerOnly: existingWorkerOnly)
         let outcome: String = switch r { case nil: "none"; case .success: "ok"; case let .failure(e): "\(e)" }
         geminiLog.notice("dedicated read: \(outcome, privacy: .public) front before=\(before, privacy: .public) after=\(frontName(), privacy: .public)")
         return r
     }
 
-    private static func readDedicatedInner(alive: () -> Bool) -> Result<String, ChromeReadError>? {
-        let front = NSWorkspace.shared.frontmostApplication
-        let id: String
+    private static func readDedicatedInner(alive: () -> Bool, existingWorkerOnly: Bool) -> Result<String, ChromeReadError>? {
+        let focus = BackgroundFocus()
+        let worker: Worker
         let freshlyOpened: Bool
         if let existing = findDedicated() {
-            id = existing.1
+            worker = existing
             freshlyOpened = false
         } else {
+            guard !existingWorkerOnly else {
+                GeminiDedicatedWindow.record(found: false)
+                return nil
+            }
             geminiLog.notice("dedicated window not found; attempting quiet auto-recovery")
             let last = UserDefaults.standard.object(forKey: GeminiDedicatedWindow.lastOpenKey) as? Date
             guard GeminiDedicatedWindow.mayOpen(lastOpen: last, now: Date()) else {
@@ -695,22 +769,24 @@ struct LiveChromeBridge: ChromeUsageBridge {
                 return nil
             }
             UserDefaults.standard.set(Date(), forKey: GeminiDedicatedWindow.lastOpenKey)
-            guard let createdID = openDedicated(alive: alive, previousFront: front) else {
+            guard let created = openDedicated(alive: alive, focus: focus) else {
                 GeminiDedicatedWindow.record(found: false)
                 return nil
             }
-            id = createdID
+            worker = created
             freshlyOpened = true
         }
         GeminiDedicatedWindow.record(found: true)
-        let w = windowByID(id)
-        defer { keepBackground(w, previousFront: front) }
+        guard let w = windowByID(worker.windowID), let tab = workerTab(worker) else { return .failure(.failed) }
+        func maintainBackground() { keepBackground(w, focus: focus, worker: worker) }
+        var navigating = freshlyOpened
+        defer { if navigating { maintainBackground() } }
         // Old builds' name: rename to the current one (ours only, checked by findDedicated/openDedicated).
-        if case let .success(n) = send("core", "getd", direct: property("GNam", of: w)), GeminiDedicatedWindow.isOurs(n.stringValue), n.stringValue != GeminiDedicatedWindow.name {
+        if !existingWorkerOnly,
+           case let .success(n) = send("core", "getd", direct: property("GNam", of: w)),
+           GeminiDedicatedWindow.isOurs(n.stringValue), n.stringValue != GeminiDedicatedWindow.name {
             set("GNam", of: w, NSAppleEventDescriptor(string: GeminiDedicatedWindow.name))
         }
-        keepBackground(w, previousFront: front)
-        let tab = property("acTa", of: w)
         // Reload only when the tab is confirmed to be exactly the usage page.
         let urlResult = send("core", "getd", direct: property("URL ", of: tab))
         switch urlResult {
@@ -728,9 +804,13 @@ struct LiveChromeBridge: ChromeUsageBridge {
                 // Only an ordinary Gemini page or a blank/error tab in our OWN verified window may be restored.
                 // Never navigate a sign-in/verification page away or touch a user's other windows.
                 if GeminiUsageURL.isGemini(url) || GeminiUsageURL.isRecoverableEmptyTab(url) {
+                    guard !existingWorkerOnly, verifiedWorker(worker.windowID) == worker,
+                          case let .success(check) = send("core", "getd", direct: property("URL ", of: tab)),
+                          check.stringValue == url, alive() else { return .failure(.tabAsleep) }
+                    focus.observe()
+                    navigating = true
                     geminiLog.notice("dedicated tab drifted to Gemini or blank/error page; restoring")
                     set("URL ", of: tab, NSAppleEventDescriptor(string: GeminiUsageURL.base))
-                    keepBackground(w, previousFront: front)
                     return .failure(.tabAsleep)
                 }
                 if GeminiUsageURL.requiresUserAuthentication(url) {
@@ -743,11 +823,26 @@ struct LiveChromeBridge: ChromeUsageBridge {
         }
         if !freshlyOpened {
             // Only this tab of our own window is ever reloaded.
-            _ = send("CrSu", "Rlod", direct: tab)
+            guard alive() else { return nil }
+            let current = verifiedWorker(worker.windowID)
+            guard current == worker,
+                  case let .success(url) = send("core", "getd", direct: property("URL ", of: tab)),
+                  let expected = url.stringValue, worker.mayReload(current: current, url: expected),
+                  let script = reloadScript(expected: expected), alive() else { return .failure(.failed) }
+            focus.observe()
+            navigating = true
+            switch send("CrSu", "ExJa", direct: tab, params: ["JvSc": NSAppleEventDescriptor(string: script)]) {
+            case let .success(result):
+                guard result.stringValue == "reloading" else { return .failure(.tabAsleep) }
+            case .failure(.code(12)): return .failure(.javascriptDisabled)
+            case .failure(.code(-1743)), .failure(.code(-1744)): return .failure(.notAllowed)
+            case .failure(.code(-1712)): return .failure(.timedOut)
+            case .failure: return .failure(.failed)
+            }
             for _ in 0..<80 {
                 guard alive() else { return nil }
                 Thread.sleep(forTimeInterval: 0.25)
-                keepBackground(w, previousFront: front)
+                maintainBackground()
                 if case let .success(l) = send("core", "getd", direct: property("ldng", of: tab)), !l.booleanValue { break }
             }
         }
@@ -755,7 +850,7 @@ struct LiveChromeBridge: ChromeUsageBridge {
         return pollUntilDecisive(
             maxAttempts: 48,
             isAlive: alive,
-            beforeAttempt: { keepBackground(w, previousFront: front) },
+            beforeAttempt: maintainBackground,
             sleep: { Thread.sleep(forTimeInterval: 0.25) },
             readOnce: { readTabOnce(tab) }
         )
@@ -834,6 +929,14 @@ struct LiveChromeBridge: ChromeUsageBridge {
         }
     }
 
+    // The event targets the pinned ID. Compare and reload in one JavaScript turn
+    // so an intervening navigation cannot redirect a separate Chrome reload event.
+    static func reloadScript(expected: String) -> String? {
+        guard GeminiUsageURL.isUsagePage(expected), let data = try? JSONEncoder().encode(expected),
+              let literal = String(data: data, encoding: .utf8) else { return nil }
+        return "(function(){if(location.href!==\(literal))return 'changed';location.reload();return 'reloading';})()"
+    }
+
     /// The page checks its own URL; any other page returns only its URL, never its text.
     static let pageScript = """
     (function(){var b='\(GeminiUsageURL.base)',u=location.href;\
@@ -877,14 +980,13 @@ struct LiveChromeBridge: ChromeUsageBridge {
         }
     }
 
-    func usageTabText() async -> Result<String, ChromeReadError>? {
+    func usageTabText(existingWorkerOnly: Bool) async -> Result<String, ChromeReadError>? {
         await Self.onQueue(cancelled: nil) { (alive: () -> Bool) -> Result<String, ChromeReadError>? in
             guard Self.status(ask: false) == .granted else { return .failure(.notAllowed) }
-            // Same queue slot: Aki must still be at the Mac. The usage tab is read where it is,
-            // in the background: nothing is activated, focused, selected, reloaded or reordered.
-            guard Self.userPresent() else { return nil }
-            if let own = Self.readDedicated(alive: alive) { return own }
-            guard alive() else { return nil }
+            // Recheck sleep on the queue. Idle widget reads never open a window or scan user tabs.
+            guard Self.canRead(existingWorkerOnly: existingWorkerOnly) else { return nil }
+            let own = Self.readDedicated(alive: alive, existingWorkerOnly: existingWorkerOnly)
+            guard own == nil, !existingWorkerOnly, alive() else { return own }
             let tabs = Self.spec("CrTb", form: "indx", Self.every, in: Self.window(nil))
             guard case let .success(urlDesc) = Self.send("core", "getd", direct: Self.property("URL ", of: tabs)),
                   case let .success(idDesc) = Self.send("core", "getd", direct: Self.property("ID  ", of: tabs)) else { return .failure(.failed) }
@@ -899,7 +1001,7 @@ struct LiveChromeBridge: ChromeUsageBridge {
                 let js = NSAppleEventDescriptor(string:
                     Self.pageScript)
                 // Listing tabs can take seconds: re-check toggle and front tab right before executing.
-                guard alive(), Self.userPresent() else { return nil }
+                guard alive(), Self.canRead(existingWorkerOnly: false) else { return nil }
                 // A loading tab (or one Chrome is restoring) is skipped, never scripted mid-load.
                 // Chrome's scripting has no "discarded" property; a discarded tab has no live page,
                 // so its reply comes back empty and is shown as 不明 below, without retrying.
@@ -928,6 +1030,8 @@ final class GeminiAppUsageMonitor {
     private var lastReadUptime: TimeInterval?
     static let enabledKey = "geminiAppReadingEnabled"
     static let cacheKey = "geminiAppLastReading"
+    private static let cacheVersion = 2
+    private static let blockedSinceKey = "geminiAppFeedBlockedSince"
     static let lastReadKey = "geminiAppLastReadAt"
     static let haltedKey = "geminiAppHalted"
     static let haltedAtKey = "geminiAppHaltedAt"
@@ -969,19 +1073,17 @@ final class GeminiAppUsageMonitor {
             state.haltedAt = haltedAt > 0 ? Date(timeIntervalSince1970: haltedAt) : state.lastRead
         }
         section = ProviderSection(provider: .gemini, windows: [], stats: [], failureText: "不明")
+        if (state.halted || !isEnabled), defaults.object(forKey: Self.cacheKey) != nil,
+           defaults.object(forKey: Self.blockedSinceKey) == nil {
+            blockFeed(at: state.haltedAt ?? clock())
+        }
         observeRecreate()
         section = cachedOrUnknown(startText)
         // Seed baseline percentages directly from cache so the very first usage drop after launch
         // is detected immediately (even before a custom clock is injected or across a reset boundary).
-        if let dict = defaults.dictionary(forKey: Self.cacheKey),
-           let rows = dict["windows"] as? [[String: Any]] {
-            for row in rows {
-                if let title = row["title"] as? String, let left = row["left"] as? Double {
-                    lastObservedPercents[title] = left
-                }
-            }
-        }
-        syncTrackedReset(from: cachedResetDates())
+        let cached = cachedWindows()
+        for window in cached { lastObservedPercents[window.title] = window.leftPercent }
+        syncTrackedReset(from: cached.compactMap(\.resetAt))
     }
 
     var isEnabled: Bool { defaults.bool(forKey: Self.enabledKey) }
@@ -1109,6 +1211,7 @@ final class GeminiAppUsageMonitor {
         let gen = generation
         setHalted(false)
         guard on else {
+            blockFeed(at: clock())
             bridge.invalidatePending(); publish(cachedOrUnknown("オフ"))
             if !isEnabled { await bridge.closeDedicatedWindow() }
             return
@@ -1117,7 +1220,11 @@ final class GeminiAppUsageMonitor {
         guard gen == generation, isEnabled else { return } // toggled again meanwhile: never ask
         let status = current == .notDetermined ? await bridge.automationStatus(ask: true) : current
         guard gen == generation, isEnabled else { return }
-        if status != .granted { publish(cachedOrUnknown(Self.text(for: status))); return }
+        if status != .granted {
+            if status == .denied || status == .notDetermined { setHalted(true) }
+            publish(cachedOrUnknown(Self.text(for: status)))
+            return
+        }
         publish(cachedOrUnknown(startText))
         await tick()
     }
@@ -1144,12 +1251,24 @@ final class GeminiAppUsageMonitor {
         // expired (shouldRead), and it must be allowed to see its own result so a good page can
         // clear the halt. `tick` is serialised by `inFlight`, so nothing else changes the halt.
         func current() -> Bool { gen == generation && active }
+        func automationGranted() async -> Bool {
+            let status = await bridge.automationStatus(ask: false)
+            guard current() else { return false }
+            if status == .denied || status == .notDetermined {
+                setHalted(true)
+                publish(cachedOrUnknown(Self.text(for: status)))
+            }
+            return status == .granted
+        }
         let now = clock()
         if let last = state.lastRead, now < last { // clock moved back: rebase, read again after interval
             state.lastRead = now; defaults.set(now.timeIntervalSince1970, forKey: Self.lastReadKey)
         }
         if let at = state.haltedAt, now < at { // same for the halt time: never stay halted forever
             state.haltedAt = now; defaults.set(now.timeIntervalSince1970, forKey: Self.haltedAtKey)
+        }
+        if let since = defaults.object(forKey: Self.blockedSinceKey) as? Date, since > now {
+            blockFeed(at: now)
         }
         dropExpiredWindowsIfNeeded(now)
         markStaleIfOld(now)
@@ -1165,7 +1284,7 @@ final class GeminiAppUsageMonitor {
             let checkUp = uptime()
             if lastChromeURLCheckUptime.map({ checkUp - $0 >= 10 }) ?? true {
                 lastChromeURLCheckUptime = checkUp
-                if await bridge.automationStatus(ask: false) == .granted {
+                if await automationGranted() {
                     grantedChecked = true
                     guard current() else { return }
                     if let url = await bridge.activeTabURL(), GeminiUsageURL.isGemini(url) {
@@ -1183,24 +1302,26 @@ final class GeminiAppUsageMonitor {
             screenAsleep: asleep,
             hour: hour,
             geminiRecentlyActive: isGeminiRecentlyActive(at: now),
-            manualRefresh: manual
+            manualRefresh: manual,
+            widgetFeedEnabled: defaults.bool(forKey: PanelPreferences.feedEnabledKey)
         )
         // Cheap local checks first; Chrome is asked nothing unless a read is due.
         guard let spacing = GeminiReadPolicy.requiredSpacing(state, signals) else { return }
         if !grantedChecked {
-            guard await bridge.automationStatus(ask: false) == .granted, current() else { return }
+            guard await automationGranted() else { return }
         }
         // Monotonic guard: a wall-clock jump forward can never shorten spacing within this run.
         let up = uptime()
         if let last = lastReadUptime, up - last < spacing { return }
-        let wasResetRetry = !manual && GeminiReadPolicy.isResetDue(state, now: now)
+        let existingWorkerOnly = idle >= GeminiReadPolicy.idleLimit
+        let wasResetRetry = !existingWorkerOnly && !manual && GeminiReadPolicy.isResetDue(state, now: now)
         if wasResetRetry { state.resetRetryCount += 1 }
         lastReadUptime = up
         let readAt = clock() // spacing counts from the actual read, not the tick start
         state.lastRead = readAt
         defaults.set(readAt.timeIntervalSince1970, forKey: Self.lastReadKey)
         readCount += 1
-        let result = await bridge.usageTabText()
+        let result = await bridge.usageTabText(existingWorkerOnly: existingWorkerOnly)
         lastReadUptime = uptime()
         let doneAt = clock() // stamp again after the read so spacing never shrinks below policy spacing
         if doneAt > readAt { state.lastRead = doneAt; defaults.set(doneAt.timeIntervalSince1970, forKey: Self.lastReadKey) }
@@ -1236,22 +1357,42 @@ final class GeminiAppUsageMonitor {
                 Self.saveDiagnostic(GeminiAppUsageParser.redactedSample(text))
                 publish(cachedOrUnknown("不明（使用量の数字を読み取れませんでした）"))
             case let outcome:
-                if var fresh = GeminiAppUsageParser.section(from: outcome, observedAt: now) {
-                    setHalted(false, at: now) // a readable page ends any earlier halt
-                    let loaded = GeminiAppUsageParser.pageLoadedAt(text)
+                let loaded = GeminiAppUsageParser.pageLoadedAt(text)
+                // A previously loaded page must not acquire a newer timestamp on every export.
+                let observed = min(loaded ?? now, now)
+                if var fresh = GeminiAppUsageParser.section(from: outcome, observedAt: observed) {
+                    // A fallback tab loaded before the halt cannot prove successful reauthentication.
+                    if let since = defaults.object(forKey: Self.blockedSinceKey) as? Date, observed < since {
+                        publish(cachedOrUnknown("新しい使用量の取得を待っています"))
+                        return
+                    }
+                    setHalted(false, at: now)
                     let (resolved, passedResets) = Self.resolvingResetsWithPassed(fresh, pageLoaded: loaded ?? now, now: now)
+                    let account = GeminiAppUsageParser.accountID(in: text, defaults: defaults)
+                    let parsedTitles = Set(fresh.windows.map(\.title))
                     fresh = resolved
+                    if parsedTitles.count < 2, let account,
+                       defaults.dictionary(forKey: Self.cacheKey)?["accountID"] as? String == account.rawValue {
+                        for window in cachedWindows() where !parsedTitles.contains(window.title) {
+                            guard let reset = window.resetAt, reset > now, let at = window.observedAt, at <= observed,
+                                  window.geminiObservation != .legacy || now.timeIntervalSince(at) < GeminiReadPolicy.staleAfter else { continue }
+                            fresh.windows.append(window)
+                            fresh.stats.append(ProviderStat(title: window.title, valueText: "前回の取得値"))
+                        }
+                    }
                     recordActivityIfChanged(fresh, at: now)
                     // If the page still echoed an elapsed reset, keep tracking it so the second
                     // post-reset retry can still fire instead of jumping ahead to the weekly reset.
                     let trackedResets = passedResets.isEmpty ? fresh.windows.compactMap(\.resetAt) : passedResets
                     syncTrackedReset(from: trackedResets)
                     if !fresh.windows.isEmpty {
-                        save(fresh, at: now)
+                        save(fresh, account: account)
+                        defaults.removeObject(forKey: Self.blockedSinceKey)
                     } else {
                         defaults.removeObject(forKey: Self.cacheKey)
                     }
                     if fresh.windows.isEmpty {
+                        fresh.geminiFeedState = .blocked
                         publish(fresh)
                         return
                     }
@@ -1282,20 +1423,19 @@ final class GeminiAppUsageMonitor {
         }
     }
 
-    private func cachedResetDates() -> [Date] {
-        guard let dict = defaults.dictionary(forKey: Self.cacheKey),
-              let at = dict["at"] as? Double,
-              let rows = dict["windows"] as? [[String: Any]] else { return [] }
-        let observed = Date(timeIntervalSince1970: at)
-        return rows.compactMap { row in
-            (row["resetAt"] as? Double).map(Date.init(timeIntervalSince1970:))
-                ?? Self.resetDate(row["reset"] as? String ?? "", after: observed)
-        }
-    }
-
     /// Never leave an elapsed window percentage on screen while waiting for the post-reset refresh.
     private func dropExpiredWindowsIfNeeded(_ now: Date) {
-        guard section.windows.contains(where: { ($0.resetAt ?? .distantFuture) <= now }) else { return }
+        let expired = section.windows.filter { ($0.resetAt ?? .distantFuture) <= now }
+        guard !expired.isEmpty else { return }
+        if !section.isStale, expired.allSatisfy({ $0.geminiObservation != .current }) {
+            // Expiry of an older, carried-over window cannot invalidate the latest read.
+            var remaining = section
+            let titles = Set(expired.map(\.title))
+            remaining.windows.removeAll { titles.contains($0.title) }
+            remaining.stats.removeAll { titles.contains($0.title) }
+            publish(remaining)
+            return
+        }
         publish(cachedOrUnknown("リセット時刻を過ぎました（最新値を自動取得中）"))
     }
 
@@ -1380,6 +1520,11 @@ final class GeminiAppUsageMonitor {
         try? sample.write(to: dir.appendingPathComponent("gemini-unreadable-sample.txt"), atomically: true, encoding: .utf8)
     }
 
+    // The retry cooldown can be cleared before the next authenticated observation.
+    private func blockFeed(at date: Date) {
+        defaults.set(date, forKey: Self.blockedSinceKey)
+    }
+
     private func setHalted(_ on: Bool, at date: Date? = nil) {
         state.halted = on
         defaults.set(on, forKey: Self.haltedKey)
@@ -1390,6 +1535,7 @@ final class GeminiAppUsageMonitor {
         }
         let at = date ?? clock()
         state.haltedAt = at
+        blockFeed(at: at)
         defaults.set(at.timeIntervalSince1970, forKey: Self.haltedAtKey)
     }
 
@@ -1411,39 +1557,54 @@ final class GeminiAppUsageMonitor {
         section = s; onChange?(s)
     }
 
-    private func save(_ s: ProviderSection, at date: Date) {
-        let rows = s.windows.map { var r: [String: Any] = ["title": $0.title, "left": $0.leftPercent, "reset": $0.resetText]
-            if let at = $0.resetAt { r["resetAt"] = at.timeIntervalSince1970 }
-            return r }
-        defaults.set(["at": date.timeIntervalSince1970, "windows": rows], forKey: Self.cacheKey)
+    private func save(_ section: ProviderSection, account: AccountID?) {
+        let rows = section.windows.compactMap { window -> [String: Any]? in
+            guard let observed = window.observedAt else { return nil }
+            var row: [String: Any] = ["title": window.title, "left": window.leftPercent,
+                                      "reset": window.resetText, "observedAt": observed.timeIntervalSince1970]
+            if let at = window.resetAt { row["resetAt"] = at.timeIntervalSince1970 }
+            if window.geminiObservation == .legacy { row["legacy"] = true }
+            return row
+        }
+        guard let oldest = section.windows.compactMap(\.observedAt).min() else { return }
+        var cache: [String: Any] = ["version": Self.cacheVersion, "at": oldest.timeIntervalSince1970, "windows": rows]
+        if let account { cache["accountID"] = account.rawValue }
+        defaults.set(cache, forKey: Self.cacheKey)
     }
 
-    /// Last real reading, marked stale with its time; otherwise 不明 with the reason.
-    func cachedOrUnknown(_ reason: String) -> ProviderSection {
-        guard let dict = defaults.dictionary(forKey: Self.cacheKey), let at = dict["at"] as? Double,
-              let rows = dict["windows"] as? [[String: Any]], !rows.isEmpty else {
-            return ProviderSection(provider: .gemini, windows: [], stats: [], failureText: reason)
-        }
-        let observed = Date(timeIntervalSince1970: at)
-        let windows: [UsageLimit] = rows.compactMap { row in
-            guard let title = row["title"] as? String, let left = row["left"] as? Double else { return nil }
+    private func cachedWindows() -> [UsageLimit] {
+        guard let dict = defaults.dictionary(forKey: Self.cacheKey),
+              let rows = dict["windows"] as? [[String: Any]] else { return [] }
+        let legacy = dict["version"] as? Int != Self.cacheVersion
+        return rows.compactMap { row in
+            guard let title = row["title"] as? String, let left = row["left"] as? Double,
+                  let at = (legacy ? dict["at"] : row["observedAt"]) as? Double else { return nil }
+            let observed = Date(timeIntervalSince1970: at)
             var w = UsageLimit(title: title, leftPercent: left, resetText: row["reset"] as? String ?? "")
             w.observedAt = observed
-            // Older caches have no resetAt: resolve the page text against when it was read.
+            w.geminiObservation = legacy || row["legacy"] as? Bool == true ? .legacy : .retained
             w.resetAt = (row["resetAt"] as? Double).map(Date.init(timeIntervalSince1970:))
                 ?? Self.resetDate(w.resetText, after: observed)
-            // The page's reset has passed since we read it (also checked at launch): the old % is meaningless.
-            if let at = w.resetAt, at <= clock() { return nil }
             return w
         }
-        if windows.isEmpty {
-            return ProviderSection(provider: .gemini, windows: [], stats: [],
-                                   failureText: "\(reason) · 要更新（前回読んだ値はリセット時刻を過ぎました）")
+    }
+
+    /// Keep the Mac's stale display independent of whether exporting a percentage is allowed.
+    func cachedOrUnknown(_ reason: String) -> ProviderSection {
+        let now = clock()
+        let cached = cachedWindows()
+        let windows = cached.filter { ($0.resetAt ?? .distantFuture) > now }
+        var s = ProviderSection(provider: .gemini, windows: windows, stats: [], failureText: reason)
+        if !isEnabled || state.halted || defaults.object(forKey: Self.blockedSinceKey) != nil {
+            s.geminiFeedState = .blocked
         }
-        let f = DateFormatter(); f.locale = Locale(identifier: "ja_JP"); f.dateFormat = "M/d HH:mm"
-        var s = ProviderSection(provider: .gemini, windows: windows, stats: [],
-                                failureText: "\(reason) · 最後に読んだ値 \(f.string(from: observed))")
-        s.isStale = true
+        if let oldest = windows.compactMap(\.observedAt).min() {
+            let f = DateFormatter(); f.locale = Locale(identifier: "ja_JP"); f.dateFormat = "M/d HH:mm"
+            s.failureText = "\(reason) · 最後に読んだ値 \(f.string(from: oldest))"
+            s.isStale = true
+        } else if !cached.isEmpty {
+            s.failureText = "\(reason) · 要更新（前回読んだ値はリセット時刻を過ぎました）"
+        }
         return s
     }
 }

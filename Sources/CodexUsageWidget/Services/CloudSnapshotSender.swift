@@ -239,18 +239,21 @@ extension CloudSenderState {
     }
 
     mutating func makeReadings(_ snapshot: MultiUsageSnapshot, now: Date,
-                               onReading: (CloudReading, Date, ProviderAccount?) -> Void = { _, _, _ in }) -> ([CloudReading], Date) {
+                               includeCachedGemini: Bool = false,
+                               onReading: (CloudReading, Date, ProviderAccount?, UsageLimit) -> Void = { _, _, _, _ in }) -> ([CloudReading], Date) {
         var result: [CloudReading] = []
         var oldest: Date?
         var fallbackOldest: Date?
         for section in snapshot.sections where Self.syncedProviders.contains(section.provider) {
-            let geminiAgedOut = section.provider == .gemini &&
+            // Only the CSV consumer can retain cached values with per-window timestamps.
+            let cachedGemini = includeCachedGemini && section.provider == .gemini
+            let geminiAgedOut = !cachedGemini && section.provider == .gemini &&
                 !section.windows.isEmpty &&
                 section.windows.allSatisfy { limit in
-                    guard let observed = limit.observedAt else { return true }
+                    guard limit.geminiObservation == .current, let observed = limit.observedAt else { return true }
                     return now.timeIntervalSince(observed) >= GeminiReadPolicy.staleAfter
                 }
-            if section.failureText != nil || section.isStale || geminiAgedOut,
+            if !cachedGemini, section.failureText != nil || section.isStale || geminiAgedOut,
                let previous = lastReadings,
                let observed = lastObservedAt, observed <= now {
                 let failed = previous.filter { $0.provider == section.provider.rawValue }
@@ -261,7 +264,7 @@ extension CloudSenderState {
                     continue
                 }
             }
-            if section.isStale || geminiAgedOut { continue }
+            if !cachedGemini, section.isStale || geminiAgedOut { continue }
             let accounts = section.displayAccounts
             let multi = accounts.count > 1
             var seen = Set<String>()
@@ -286,7 +289,8 @@ extension CloudSenderState {
                 guard let observed = limit.observedAt else { continue }
                 guard observed.timeIntervalSince1970.isFinite, observed.timeIntervalSince1970 >= 0,
                       observed <= now else { continue }
-                if section.provider == .gemini, now.timeIntervalSince(observed) >= GeminiReadPolicy.staleAfter { continue }
+                if !cachedGemini, section.provider == .gemini,
+                   limit.geminiObservation != .current || now.timeIntervalSince(observed) >= GeminiReadPolicy.staleAfter { continue }
                 oldest = oldest.map { min($0, observed) } ?? observed
                 seen.insert(readingKey)
                 let id = readingID(for: key)
@@ -298,7 +302,7 @@ extension CloudSenderState {
                                            remainingPercent: unavailable ? nil : limit.leftPercent,
                                            resetAt: unavailable ? nil : reset, availability: unavailable ? "unavailable" : "available")
                 result.append(reading)
-                onReading(reading, observed, account)
+                onReading(reading, observed, account, limit)
             }
         }
         return (result.sorted { "\($0.provider)/\($0.accountID)/\($0.window)" < "\($1.provider)/\($1.accountID)/\($1.window)" }, oldest ?? fallbackOldest ?? snapshot.updatedAt)

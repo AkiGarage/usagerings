@@ -1,3 +1,4 @@
+import JavaScriptCore
 import XCTest
 @testable import CodexUsageWidget
 
@@ -100,6 +101,55 @@ final class GeminiAppUsageParserTests: XCTestCase {
         for url in ["https://accounts.google.com/signin", "https://example.com/", "chrome://settings/"] {
             XCTAssertFalse(GeminiUsageURL.isRecoverableEmptyTab(url), url)
         }
+    }
+
+    func testGeminiInputOrOtherAppDisarmsFocusRestore() {
+        var focus = GeminiDedicatedWindow.FocusGuard(original: 1)
+        focus.observe(front: 2, chrome: 2, elapsed: 1, idle: 900)
+        XCTAssertTrue(focus.mayRestore(front: 2, chrome: 2, workerSurfaced: true))
+        XCTAssertFalse(focus.mayRestore(front: 2, chrome: 2, workerSurfaced: false))
+        XCTAssertFalse(focus.mayRestore(front: 3, chrome: 2, workerSurfaced: true))
+        var switched = focus
+        switched.observe(front: 3, chrome: 2, elapsed: 2, idle: 901)
+        XCTAssertFalse(switched.mayRestore(front: 2, chrome: 2, workerSurfaced: true))
+        focus.observe(front: 2, chrome: 2, elapsed: 3, idle: 0.1)
+        XCTAssertFalse(focus.mayRestore(front: 2, chrome: 2, workerSurfaced: true))
+    }
+
+    func testGeminiGuardedReloadChecksLocationInSameEvent() throws {
+        let context = try XCTUnwrap(JSContext())
+        let script = try XCTUnwrap(LiveChromeBridge.reloadScript(expected: GeminiUsageURL.base))
+        context.evaluateScript("var count=0,location={href:'https://accounts.google.com/',reload:function(){count++}}")
+        XCTAssertEqual(context.evaluateScript(script)?.toString(), "changed")
+        XCTAssertEqual(context.evaluateScript("count")?.toInt32(), 0)
+        context.evaluateScript("location.href='https://gemini.google.com/usage'")
+        XCTAssertEqual(context.evaluateScript(script)?.toString(), "reloading")
+        XCTAssertEqual(context.evaluateScript("count")?.toInt32(), 1)
+        XCTAssertNil(LiveChromeBridge.reloadScript(expected: "https://accounts.google.com/"))
+        let changed = try XCTUnwrap(LiveChromeBridge.reloadScript(expected: GeminiUsageURL.base + "?x=\";count++;/*"))
+        XCTAssertEqual(context.evaluateScript(changed)?.toString(), "changed")
+        XCTAssertEqual(context.evaluateScript("count")?.toInt32(), 1)
+    }
+
+    func testGeminiCloseRequiresSameSingleWorkerAndTargetsOnlyItsTab() {
+        let worker = GeminiDedicatedWindow.Worker(windowID: "1", tabID: "2")
+        var closed: [String] = []
+        func close(_ target: GeminiDedicatedWindow.Worker) -> Bool { closed.append(target.tabID); return true }
+        XCTAssertFalse(worker.closeIfUnchanged(current: nil, closeTab: close))
+        XCTAssertFalse(worker.closeIfUnchanged(current: .init(windowID: "1", tabID: "3"), closeTab: close))
+        XCTAssertTrue(worker.closeIfUnchanged(current: worker, closeTab: close))
+        XCTAssertEqual(closed, ["2"])
+    }
+
+    func testDedicatedReloadRequiresSameVerifiedTabAndUsageURL() {
+        let worker = GeminiDedicatedWindow.Worker(windowID: "1", tabID: "2")
+        let usage = GeminiUsageURL.base
+        XCTAssertTrue(worker.mayReload(current: worker, url: usage))
+        XCTAssertFalse(worker.mayReload(current: nil, url: usage))
+        XCTAssertFalse(worker.mayReload(current: .init(windowID: "1", tabID: "3"), url: usage))
+        XCTAssertFalse(worker.mayReload(current: .init(windowID: "3", tabID: "2"), url: usage))
+        XCTAssertFalse(worker.mayReload(current: worker, url: "https://accounts.google.com/"))
+        XCTAssertFalse(worker.mayReload(current: worker, url: nil))
     }
 
     func testDedicatedSelectionPrefersExactHiddenUsageAndNeverTouchesVisibleWindow() {
@@ -298,7 +348,7 @@ final class GeminiCloseAllTests: XCTestCase {
         var calls = 0
         XCTAssertEqual(GeminiDedicatedWindow.closeAll(find: { "a" }, close: { _ in calls += 1; return true }), 1)
         XCTAssertEqual(calls, 1)
-        XCTAssertEqual(GeminiDedicatedWindow.closeAll(find: { nil }, close: { _ in true }), 0)
+        XCTAssertEqual(GeminiDedicatedWindow.closeAll(find: { nil as String? }, close: { _ in true }), 0)
     }
 }
 
@@ -314,7 +364,12 @@ final class FakeGeminiBridge: ChromeUsageBridge, @unchecked Sendable {
         return status
     }
     func activeTabURL() -> String? { urlReads += 1; return url }
-    func usageTabText() -> Result<String, ChromeReadError>? { textReads += 1; return text }
+    var existingWorkerOnlyReads = 0
+    func usageTabText(existingWorkerOnly: Bool) -> Result<String, ChromeReadError>? {
+        if existingWorkerOnly { existingWorkerOnlyReads += 1 }
+        textReads += 1
+        return text
+    }
     var invalidated = 0
     func invalidatePending() { invalidated += 1 }
     var closed = 0
@@ -406,6 +461,213 @@ final class GeminiAppUsageMonitorTests: XCTestCase {
         await m.tick(); XCTAssertEqual(b.textReads, 0)
     }
 
+    func testIdleWidgetRetriesAfterTimeoutAtQuietCadenceOnlyWhileAwake() async {
+        let b = FakeGeminiBridge()
+        let m = make(b, now: noon)
+        defaults.set(true, forKey: GeminiAppUsageMonitor.enabledKey)
+        defaults.set(true, forKey: PanelPreferences.feedEnabledKey)
+        var now = noon
+        m.clock = { now }
+        m.idleSeconds = { 8 * 3600 }
+        m.noteGeminiActivity(at: now)
+        b.text = .failure(.timedOut)
+        await m.tick()
+        XCTAssertEqual(b.textReads, 1)
+        XCTAssertFalse(m.state.halted)
+        now = now.addingTimeInterval(GeminiReadPolicy.interval - 1)
+        await m.tick()
+        XCTAssertEqual(b.textReads, 1)
+        now = now.addingTimeInterval(1)
+        m.screenAsleep = { true }
+        await m.tick()
+        XCTAssertEqual(b.textReads, 1)
+        m.screenAsleep = { false }
+        b.text = .success("Usage limits\nCurrent usage\n40% used\nWeekly limit\n10% used")
+        await m.tick()
+        XCTAssertEqual(m.section.windows.map(\.observedAt), [now, now])
+        now = now.addingTimeInterval(GeminiReadPolicy.interval)
+        await m.tick()
+        XCTAssertEqual(b.textReads, 3)
+        XCTAssertEqual(b.existingWorkerOnlyReads, 3)
+        XCTAssertEqual(b.urlReads, 0)
+        XCTAssertEqual(b.asked, 0)
+        defaults.set(false, forKey: PanelPreferences.feedEnabledKey)
+        now = now.addingTimeInterval(GeminiReadPolicy.interval)
+        await m.tick()
+        XCTAssertEqual(b.textReads, 3)
+    }
+
+    private func export(_ section: ProviderSection, to feed: WidgetFeed, at now: Date) -> [WidgetFeedRow] {
+        let snapshot = MultiUsageSnapshot(sections: [section], codexSnapshot: nil, updatedAt: now)
+        return feed.update(snapshot, targets: [.gemini], partial: true, now: now)
+    }
+
+    func testGeminiFeedBlocksCurrentAndOmittedRowsOnAuthPermissionAndOff() async {
+        let b = FakeGeminiBridge()
+        var now = noon
+        let m = make(b, now: now)
+        m.clock = { now }
+        let feed = WidgetFeed()
+        b.text = .success("Usage limits\nCurrent usage\n40% used\n16:00にリセット\nWeekly limit\n10% used\n18:00にリセット")
+        await m.setEnabled(true)
+        let initial = export(m.section, to: feed, at: now)
+        XCTAssertEqual(initial.map(\.reading.remainingPercent), [60, 90])
+        now.addTimeInterval(GeminiReadPolicy.staleAfter + 1)
+        m.screenAsleep = { true }
+        await m.tick()
+        XCTAssertEqual(export(m.section, to: feed, at: now).map(\.reading.remainingPercent), [60, 90])
+        XCTAssertEqual(b.textReads, 1)
+        m.screenAsleep = { false }
+        b.text = .failure(.authenticationRequired)
+        await m.tick()
+        XCTAssertTrue(m.state.halted)
+        var halted = m.section
+        halted.windows.removeLast()
+        let blocked = export(halted, to: feed, at: now)
+        XCTAssertEqual(blocked.map(\.reading.availability), ["unavailable", "unavailable"])
+        XCTAssertTrue(blocked.allSatisfy { $0.reading.remainingPercent == nil && $0.reading.resetAt == nil })
+        XCTAssertFalse(m.section.windows.isEmpty)
+        await m.setEnabled(false)
+        XCTAssertEqual(export(m.section, to: WidgetFeed(), at: now).map(\.reading.availability), ["unavailable", "unavailable"])
+        b.status = .denied
+        await m.setEnabled(true)
+        XCTAssertEqual(export(m.section, to: WidgetFeed(), at: now).map(\.reading.availability), ["unavailable", "unavailable"])
+    }
+
+    func testGeminiPartialReadSurvivesRestartWithIndependentTimes() async throws {
+        let b = FakeGeminiBridge()
+        let first = Calendar.current.startOfDay(for: Date()).addingTimeInterval(36 * 3600)
+        var now = first
+        let m = make(b, now: now)
+        m.clock = { now }
+        b.text = .success("Google Account: Demo (one@example.invalid)\nCurrent usage\n40% used\n16:00にリセット\nWeekly limit\n10% used\n13:01にリセット")
+        await m.setEnabled(true)
+        let weeklyReset = try XCTUnwrap(m.section.windows.last?.resetAt)
+        now.addTimeInterval(3600)
+        b.text = .success("Google Account: Demo (one@example.invalid)\nCurrent usage\n55% used\n16:00にリセット")
+        await m.tick()
+        var cloud = CloudSenderState()
+        let snapshot = MultiUsageSnapshot(sections: [m.section], codexSnapshot: nil, updatedAt: now)
+        let (readings, observed) = cloud.makeReadings(snapshot, now: now)
+        XCTAssertEqual(readings.map(\.window), ["session"])
+        XCTAssertEqual(readings.first?.remainingPercent, 45)
+        XCTAssertEqual(observed, now)
+        let cache = try XCTUnwrap(defaults.dictionary(forKey: GeminiAppUsageMonitor.cacheKey))
+        XCTAssertFalse(cache.description.contains("example.invalid"))
+        let restarted = make(FakeGeminiBridge(), now: now)
+        let rows = export(restarted.section, to: WidgetFeed(), at: now)
+        XCTAssertEqual(rows.map(\.reading.remainingPercent), [45, 90])
+        XCTAssertEqual(rows.map(\.observedAt), [now, first])
+        XCTAssertEqual(rows.last?.reading.resetAt, weeklyReset)
+
+        now = weeklyReset
+        m.screenAsleep = { true } // no new read to mask the retained window expiring
+        await m.tick()
+        XCTAssertEqual(m.section.windows.map(\.leftPercent), [45])
+        let afterReset = MultiUsageSnapshot(sections: [m.section], codexSnapshot: nil, updatedAt: now)
+        XCTAssertEqual(cloud.makeReadings(afterReset, now: now).0.map(\.remainingPercent), [45])
+    }
+
+    func testGeminiAccountBoundaryDropsUnconfirmedWeeklyFromMemoryAndDisk() async {
+        let b = FakeGeminiBridge()
+        var now = noon
+        let m = make(b, now: now)
+        m.clock = { now }
+        let feed = WidgetFeed()
+        for next in ["Google Account: Demo (two@example.invalid)", "", "Google Account: Demo (one@example.invalid)\nGoogle Account: Demo (two@example.invalid)"] {
+            b.text = .success("Google Account: Demo (one@example.invalid)\nCurrent usage\n40% used\n16:00にリセット\nWeekly limit\n10% used\n18:00にリセット")
+            await m.setEnabled(true)
+            XCTAssertEqual(export(m.section, to: feed, at: now).map(\.reading.remainingPercent), [60, 90])
+            now.addTimeInterval(301)
+            b.text = .success(next + "\nCurrent usage\n55% used\n16:00にリセット")
+            await m.tick()
+            XCTAssertEqual(export(m.section, to: feed, at: now).compactMap(\.reading.remainingPercent), [45])
+            XCTAssertEqual(m.cachedOrUnknown("test").windows.map(\.leftPercent), [45])
+            now.addTimeInterval(301)
+        }
+    }
+
+    func testGeminiRetryWaitsForSuccessDespiteCooldownRestartAndTimeout() async {
+        let b = FakeGeminiBridge()
+        var now = Calendar.current.startOfDay(for: Date()).addingTimeInterval(36 * 3600)
+        let m = make(b, now: now)
+        m.clock = { now }
+        b.text = .success("Current usage\n40% used\n16:00にリセット")
+        await m.setEnabled(true)
+        now.addTimeInterval(301)
+        b.text = .failure(.authenticationRequired)
+        await m.tick()
+        await m.recreateWindow()
+        XCTAssertEqual(b.textReads, 2)
+        XCTAssertEqual(m.section.geminiFeedState, .blocked)
+        let restarted = make(b, now: now)
+        restarted.clock = { now }
+        XCTAssertEqual(restarted.section.geminiFeedState, .blocked)
+        now.addTimeInterval(301)
+        b.text = .failure(.timedOut)
+        await restarted.tick()
+        XCTAssertEqual(restarted.section.geminiFeedState, .blocked)
+        now.addTimeInterval(301)
+        b.text = .success("Current usage\n80% used\n16:00にリセット\n@@loaded \(Int(now.timeIntervalSince1970) - 1000)")
+        await restarted.tick()
+        XCTAssertEqual(restarted.section.geminiFeedState, .blocked)
+        now.addTimeInterval(301)
+        b.text = .success("Current usage\n50% used\n16:00にリセット")
+        await restarted.tick()
+        XCTAssertEqual(restarted.section.geminiFeedState, .allowed)
+        await restarted.setEnabled(false)
+        await restarted.setEnabled(true)
+        XCTAssertEqual(restarted.section.geminiFeedState, .blocked)
+        XCTAssertEqual(export(restarted.section, to: WidgetFeed(), at: now).first?.reading.availability, "unavailable")
+    }
+
+    func testGeminiScopedLegacyWeeklyMigratesOnlyUntilOriginalDeadline() async throws {
+        let now = Calendar.current.startOfDay(for: Date()).addingTimeInterval(36 * 3600)
+        let observed = now.addingTimeInterval(-120)
+        let account = AccountID(provider: .gemini, source: "email", value: "one@example.invalid",
+                                salt: AccountIdentitySalt.load(defaults: defaults))
+        defaults.set(true, forKey: GeminiAppUsageMonitor.enabledKey)
+        for key in [account.rawValue, ""] {
+            defaults.removeObject(forKey: GeminiAppUsageMonitor.lastReadKey)
+            defaults.set(["at": observed.timeIntervalSince1970, "accountID": key, "windows": [
+                ["title": "Gemini · Weekly", "left": 90.0, "resetAt": now.addingTimeInterval(3600).timeIntervalSince1970]
+            ]], forKey: GeminiAppUsageMonitor.cacheKey)
+            let b = FakeGeminiBridge()
+            b.text = .success("Google Account: Demo (one@example.invalid)\nCurrent usage\n40% used\n16:00にリセット")
+            let m = make(b, now: now)
+            let feed = WidgetFeed()
+            XCTAssertEqual(export(m.section, to: feed, at: now).first?.reading.remainingPercent, 90)
+            await m.setEnabled(true)
+            let expected: [Double] = key.isEmpty ? [60] : [60, 90]
+            XCTAssertEqual(export(m.section, to: feed, at: now).compactMap(\.reading.remainingPercent), expected)
+            let restarted = make(FakeGeminiBridge(), now: now)
+            let rows = export(restarted.section, to: WidgetFeed(), at: now)
+            XCTAssertEqual(rows.compactMap(\.reading.remainingPercent), expected)
+            if !key.isEmpty {
+                XCTAssertEqual(rows.last?.observedAt, observed)
+                let expired = observed.addingTimeInterval(GeminiReadPolicy.staleAfter)
+                XCTAssertEqual(export(restarted.section, to: WidgetFeed(), at: expired).map(\.reading.remainingPercent), [60, nil])
+            }
+        }
+    }
+
+    func testGeminiLegacyFeedExpiresAfterTenMinutesEvenOnPartialExport() async {
+        let now = Date(timeIntervalSince1970: floor(Date().timeIntervalSince1970))
+        let observed = now.addingTimeInterval(-60)
+        defaults.set(true, forKey: GeminiAppUsageMonitor.enabledKey)
+        defaults.set(["at": observed.timeIntervalSince1970, "windows": [
+            ["title": "Gemini · Weekly", "left": 90.0, "resetAt": now.addingTimeInterval(3600).timeIntervalSince1970]
+        ]], forKey: GeminiAppUsageMonitor.cacheKey)
+        let m = make(FakeGeminiBridge(), now: now)
+        let feed = WidgetFeed()
+        XCTAssertEqual(export(m.section, to: feed, at: now).first?.reading.remainingPercent, 90)
+        let expired = observed.addingTimeInterval(GeminiReadPolicy.staleAfter)
+        let other = MultiUsageSnapshot(sections: [], codexSnapshot: nil, updatedAt: expired)
+        let partial = feed.update(other, targets: [.codex], partial: true, now: expired)
+        XCTAssertEqual(partial.first?.reading.availability, "unavailable")
+        XCTAssertEqual(export(m.section, to: WidgetFeed(), at: expired).first?.reading.availability, "unavailable")
+    }
+
     func testOldPageIsMarkedWithItsAge() async {
         let b = FakeGeminiBridge(); let now = noon
         let loaded = Int(now.timeIntervalSince1970) - 3 * 3600
@@ -414,6 +676,8 @@ final class GeminiAppUsageMonitorTests: XCTestCase {
         await m.setEnabled(true)
         XCTAssertEqual(m.section.windows.map(\.leftPercent), [60])
         XCTAssertTrue(m.section.isStale)
+        XCTAssertEqual(m.section.windows.first?.observedAt, Date(timeIntervalSince1970: Double(loaded)))
+        XCTAssertEqual(m.cachedOrUnknown("cached").windows.first?.observedAt, m.section.windows.first?.observedAt)
         XCTAssertTrue(m.section.failureText?.contains("3時間前") ?? false, m.section.failureText ?? "")
     }
 

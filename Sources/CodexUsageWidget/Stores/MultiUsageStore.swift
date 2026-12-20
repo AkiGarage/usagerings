@@ -245,8 +245,10 @@ final class MultiUsageStore: ObservableObject {
         let merged = Self.withGemini(section, in: raw)
         rawSnapshot = merged
         snapshot = visible(merged)
-        // Keep the widget cache current; the next batch export writes it.
-        _ = widgetFeed.update(merged, targets: [.gemini], partial: true)
+        // A halt, opt-out or new reset time must reach the CSV before the next batch.
+        if let preferences {
+            widgetFeed.offer(snapshot, preferences: preferences, targets: [.gemini], partial: true)
+        }
     }
 
     static func withGemini(_ section: ProviderSection?, in snapshot: MultiUsageSnapshot) -> MultiUsageSnapshot {
@@ -261,6 +263,7 @@ final class MultiUsageStore: ObservableObject {
         queuedFullRefresh = false
         // Keep the in-flight slot occupied until its CLI fetch actually finishes.
         geminiMonitor?.stop()
+        widgetFeed.cancelGeminiExpiry()
         if case let .live(service, _) = dataSource { service.claudeUsage?.setOnChange(nil) }
         claudeActivityTask?.cancel()
         claudeActivityTask = nil
