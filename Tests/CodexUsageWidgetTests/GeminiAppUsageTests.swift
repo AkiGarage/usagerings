@@ -314,7 +314,12 @@ final class FakeGeminiBridge: ChromeUsageBridge, @unchecked Sendable {
         return status
     }
     func activeTabURL() -> String? { urlReads += 1; return url }
-    func usageTabText() -> Result<String, ChromeReadError>? { textReads += 1; return text }
+    var existingWorkerOnlyReads = 0
+    func usageTabText(existingWorkerOnly: Bool) -> Result<String, ChromeReadError>? {
+        if existingWorkerOnly { existingWorkerOnlyReads += 1 }
+        textReads += 1
+        return text
+    }
     var invalidated = 0
     func invalidatePending() { invalidated += 1 }
     var closed = 0
@@ -406,6 +411,42 @@ final class GeminiAppUsageMonitorTests: XCTestCase {
         await m.tick(); XCTAssertEqual(b.textReads, 0)
     }
 
+    func testIdleWidgetRetriesAfterTimeoutAtQuietCadenceOnlyWhileAwake() async {
+        let b = FakeGeminiBridge()
+        let m = make(b, now: noon)
+        defaults.set(true, forKey: GeminiAppUsageMonitor.enabledKey)
+        defaults.set(true, forKey: PanelPreferences.feedEnabledKey)
+        var now = noon
+        m.clock = { now }
+        m.idleSeconds = { 8 * 3600 }
+        m.noteGeminiActivity(at: now)
+        b.text = .failure(.timedOut)
+        await m.tick()
+        XCTAssertEqual(b.textReads, 1)
+        XCTAssertFalse(m.state.halted)
+        now = now.addingTimeInterval(GeminiReadPolicy.interval - 1)
+        await m.tick()
+        XCTAssertEqual(b.textReads, 1)
+        now = now.addingTimeInterval(1)
+        m.screenAsleep = { true }
+        await m.tick()
+        XCTAssertEqual(b.textReads, 1)
+        m.screenAsleep = { false }
+        b.text = .success("Usage limits\nCurrent usage\n40% used\nWeekly limit\n10% used")
+        await m.tick()
+        XCTAssertEqual(m.section.windows.map(\.observedAt), [now, now])
+        now = now.addingTimeInterval(GeminiReadPolicy.interval)
+        await m.tick()
+        XCTAssertEqual(b.textReads, 3)
+        XCTAssertEqual(b.existingWorkerOnlyReads, 3)
+        XCTAssertEqual(b.urlReads, 0)
+        XCTAssertEqual(b.asked, 0)
+        defaults.set(false, forKey: PanelPreferences.feedEnabledKey)
+        now = now.addingTimeInterval(GeminiReadPolicy.interval)
+        await m.tick()
+        XCTAssertEqual(b.textReads, 3)
+    }
+
     func testOldPageIsMarkedWithItsAge() async {
         let b = FakeGeminiBridge(); let now = noon
         let loaded = Int(now.timeIntervalSince1970) - 3 * 3600
@@ -414,6 +455,8 @@ final class GeminiAppUsageMonitorTests: XCTestCase {
         await m.setEnabled(true)
         XCTAssertEqual(m.section.windows.map(\.leftPercent), [60])
         XCTAssertTrue(m.section.isStale)
+        XCTAssertEqual(m.section.windows.first?.observedAt, Date(timeIntervalSince1970: Double(loaded)))
+        XCTAssertEqual(m.cachedOrUnknown("cached").windows.first?.observedAt, m.section.windows.first?.observedAt)
         XCTAssertTrue(m.section.failureText?.contains("3時間前") ?? false, m.section.failureText ?? "")
     }
 

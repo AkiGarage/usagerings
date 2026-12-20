@@ -106,6 +106,35 @@ final class WidgetFeedTests: XCTestCase {
         XCTAssertTrue(update().allSatisfy { $0.reading.availability == "unavailable" })
     }
 
+    func testGeminiRetainsOnlyUnexpiredObservationsAcrossFailureAndRestart() async {
+        let now = date
+        let observed = now.addingTimeInterval(-8 * 3600)
+        let future = now.addingTimeInterval(3600)
+        var session = UsageLimit(title: "Gemini · 5h", leftPercent: 17, resetText: "")
+        session.observedAt = observed
+        session.resetAt = now.addingTimeInterval(-60)
+        var weekly = UsageLimit(title: "Gemini · Weekly", leftPercent: 91, resetText: "")
+        weekly.observedAt = observed
+        weekly.resetAt = future
+        let feed = WidgetFeed()
+        func export(_ limits: [UsageLimit]) -> String {
+            var section = ProviderSection(provider: .gemini, windows: limits, stats: [], failureText: "cached")
+            section.isStale = true
+            let snapshot = MultiUsageSnapshot(sections: [section], codexSnapshot: nil, updatedAt: now)
+            return WidgetFeed.csv(feed.update(snapshot, targets: [.gemini], partial: false, now: now))
+        }
+        let iso = ISO8601DateFormatter()
+        let stamp = iso.string(from: observed)
+        let expected = "gemini,weekly,1,91,\(iso.string(from: future)),available,\(stamp),healthy"
+        let cached = export([session, weekly])
+        XCTAssertTrue(cached.contains("gemini,session,1,,,unavailable,\(stamp),"), cached)
+        XCTAssertTrue(cached.contains(expected), cached)
+        XCTAssertTrue(export([]).contains(expected))
+        let other = MultiUsageSnapshot(sections: [], codexSnapshot: nil, updatedAt: future)
+        let expired = feed.update(other, targets: [.codex], partial: true, now: future)
+        XCTAssertTrue(WidgetFeed.csv(expired).contains("gemini,weekly,1,,,unavailable,\(stamp),"))
+    }
+
     func testExactCSV() async {
         let csv = WidgetFeed.csv(rows)
         XCTAssertEqual(csv, header + """

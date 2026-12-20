@@ -5,6 +5,13 @@ struct WidgetFeedRow {
     let observedAt: Date?
     var slot: Int
 
+    // A batch refresh must never advance Gemini's independently observed timestamp.
+    func validGeminiRow(at now: Date, cached: Bool) -> Self {
+        guard let observedAt, observedAt <= now else { return unavailable }
+        if let reset = reading.resetAt { return reset > now ? self : unavailable }
+        return cached || now.timeIntervalSince(observedAt) >= GeminiReadPolicy.staleAfter ? unavailable : self
+    }
+
     var unavailable: Self {
         Self(reading: CloudReading(provider: reading.provider, accountID: reading.accountID, window: reading.window,
                                    remainingPercent: nil, resetAt: nil, availability: "unavailable"), observedAt: observedAt, slot: slot)
@@ -46,11 +53,15 @@ final class WidgetFeed {
     }
 
     // Never read the display cache for providers outside this fetch.
-    func update(_ snapshot: MultiUsageSnapshot, targets: Set<ProviderID>, partial: Bool) -> [WidgetFeedRow] {
+    func update(_ snapshot: MultiUsageSnapshot, targets: Set<ProviderID>, partial: Bool, now: Date = Date()) -> [WidgetFeedRow] {
         let previous = rows
         let targetNames = Set(targets.map(\.rawValue))
         rows = partial ? previous.filter { !targetNames.contains($0.reading.provider) } : []
-        let now = Date()
+        if partial && !targets.contains(.gemini) {
+            for index in rows.indices where rows[index].reading.provider == ProviderID.gemini.rawValue {
+                rows[index] = rows[index].validGeminiRow(at: now, cached: false)
+            }
+        }
         for var section in snapshot.sections where targets.contains(section.provider)
             && CloudSenderState.syncedProviders.contains(section.provider) {
             let provider = section.provider
@@ -62,7 +73,7 @@ final class WidgetFeed {
                 !account.feedFailed && section.windows.contains { ($0.accountIndex ?? 0) == account.index }
             }
             let failed = section.isStale || (!hasSuccess && (section.failureText != nil || section.failureReason != nil))
-            if failed && section.accounts.isEmpty && !old.isEmpty {
+            if provider != .gemini && failed && section.accounts.isEmpty && !old.isEmpty {
                 rows += old.map(\.unavailable)
                 continue
             }
@@ -77,13 +88,18 @@ final class WidgetFeed {
                 }
             }
             let batch = MultiUsageSnapshot(sections: [section], codexSnapshot: nil, updatedAt: snapshot.updatedAt)
-            _ = history.makeReadings(batch, now: now) { reading, observed, account in
+            _ = history.makeReadings(batch, now: now, includeCachedGemini: true) { reading, observed, account in
                 let row = WidgetFeedRow(reading: reading, observedAt: observed, slot: slots[account?.index ?? 0] ?? 1)
-                current.append(failed || account?.feedFailed == true ? row.unavailable : row)
+                if provider == .gemini {
+                    current.append(row.validGeminiRow(at: now, cached: failed))
+                } else {
+                    current.append(failed || account?.feedFailed == true ? row.unavailable : row)
+                }
             }
-            if current.isEmpty && !old.isEmpty && provider == .gemini {
-                rows += old.map(\.unavailable)
-                continue
+            if provider == .gemini {
+                for row in old where !current.contains(where: { $0.reading.window == row.reading.window }) {
+                    current.append(row.validGeminiRow(at: now, cached: true))
+                }
             }
             for account in accounts where failed || account.feedFailed || (provider == .gemini && current.isEmpty) {
                 let stableID = account.id.flatMap { $0.stableForCloud ? $0 : nil }
