@@ -1,9 +1,9 @@
 ---- MODULE GeminiHalt ----
 EXTENDS Naturals
-\* Gemini 停止の期限付き回復 (Sources/CodexUsageWidget/Services/GeminiAppUsage.swift, sync f87c804)。
+\* Gemini 停止の期限付き回復 (Sources/CodexUsageWidget/Services/GeminiAppUsage.swift, sync 532bd00)。
 \* 停止は時刻を記録し、60分で期限が切れて再試行する。読めるページが停止を解く。
 \* 一時エラー表示では停止しない。値を保存できるのは usage ページを正常に読めた時だけ。
-\* 1時間単位 = 5分。quiet hours・画面スリープ・アイドル・時計巻き戻しは bounds (docs/formal の SKILL.md 参照)。
+\* 1時間単位 = 5分。画面スリープ・アイドル(widgetFeedオフ時)・時計巻き戻し・halt前ロード済みの非専用タブ(blockedSince)は bounds (docs/formal の SKILL.md 参照)。
 \*
 \* 実装のスイッチ。本体 cfg はすべて FALSE。各 Fault-*.cfg は1つだけ TRUE にする。
 CONSTANT HaltNeverExpires,  \* TRUE = 停止の期限切れを無効化 (Fault-GeminiHaltForever)
