@@ -46,6 +46,7 @@ struct MultiUsageService: Sendable {
     func fetchAll(
         now: Date = Date(),
         disabled: Set<ProviderID> = [],
+        claudeAccounts: [ClaudeCLIAccount]? = nil,
         timeZone: TimeZone = .current,
         calendar: Calendar = .current
     ) async -> MultiUsageSnapshot {
@@ -58,7 +59,7 @@ struct MultiUsageService: Sendable {
         async let deepseek = fetchProviderUnlessDisabled(.deepseek, disabled: disabled, now: now, timeZone: timeZone, calendar: calendar)
         async let opendesign = fetchOpenDesignUnlessDisabled(disabled: disabled, now: now)
         async let tickets = disabled.contains(.zai) ? nil : zaiTicketClient?.fetch()
-        let cliAccounts = disabled.contains(.claude) ? [] : ClaudeCLIAccountSettings.load()
+        let cliAccounts = disabled.contains(.claude) ? [] : (claudeAccounts ?? ClaudeCLIAccountSettings.load())
         async let blocks = disabled.contains(.claude) ? nil : claudeRateLimitMonitor?.blocks(now: now, cliAccounts: cliAccounts)
         let (codexResult, zaiResult, openDesignResult, ticketResult, blockResult) =
             await (codex, zai, opendesign, tickets, blocks)
@@ -144,7 +145,7 @@ struct MultiUsageService: Sendable {
 
     static let claudePendingText = "Claude: CodexBar CLI の値を取得中"
 
-    static let claudePendingSection = ProviderSection(provider: .claude, windows: [], stats: [], failureText: claudePendingText)
+    static let claudePendingSection = ProviderSection(provider: .claude, windows: [], stats: [], failureText: claudePendingText, claudePending: true)
 
     static let hiddenText = "非表示（取得していません）"
 

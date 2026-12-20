@@ -1,4 +1,5 @@
 import Foundation
+import os
 
 struct WidgetFeedRow {
     let reading: CloudReading
@@ -33,6 +34,9 @@ final class WidgetFeed {
         ("Claude and GPT models", "antigravity_claude_gpt"),
         ("Gemini Models", "antigravity_gemini")
     ]
+    nonisolated private static let header = "provider,window,slot,remaining_percent,reset_at,status,observed_at,tone"
+    private var claudePending = false
+    private var launchRows: OSAllocatedUnfairLock<(folder: String, rows: [(Date, String)])?>? = .init(initialState: nil)
     private var poolRows: [WidgetFeedRow] = []
     private var history = CloudSenderState()
     private var rows: [WidgetFeedRow] = []
@@ -72,9 +76,18 @@ final class WidgetFeed {
                 self.writeCurrentRows(preferences)
             }
         }
+        let cache = claudePending ? launchRows : nil
         queue.async {
             guard generation.withLock({ $0 == token }) else { return }
-            let status = Self.write(rows, folder: folder)
+            // Keep disk-only rows out of account history and off the main actor.
+            let saved: [(Date, String)] = cache?.withLock { state -> [(Date, String)] in
+                if state?.folder != folder {
+                    state = (folder, Self.readClaudeRows(folder: folder))
+                }
+                return state?.rows ?? []
+            } ?? []
+            let now = Date()
+            let status = Self.write(rows, folder: folder, savedClaude: saved.filter { $0.0 > now }.map(\.1))
             DispatchQueue.main.async {
                 guard generation.withLock({ $0 == token }) else { return }
                 preferences.widgetFeedStatus = status
@@ -90,6 +103,11 @@ final class WidgetFeed {
 
     // Never read the display cache for providers outside this fetch.
     func update(_ snapshot: MultiUsageSnapshot, targets: Set<ProviderID>, partial: Bool, now: Date = Date()) -> [WidgetFeedRow] {
+        if !partial || targets.contains(.claude) {
+            let claude = targets.contains(.claude) ? snapshot.sections.first { $0.provider == .claude } : nil
+            claudePending = claude?.claudePending == true
+            if let claude, !claude.claudePending { launchRows = nil }
+        }
         let previous = rows
         let targetNames = Set(targets.map(\.rawValue))
         rows = partial ? previous.filter { !targetNames.contains($0.reading.provider) } : []
@@ -216,7 +234,29 @@ final class WidgetFeed {
         return URL(fileURLWithPath: (folder as NSString).expandingTildeInPath, isDirectory: true)
     }
 
-    nonisolated static func write(_ rows: [WidgetFeedRow], folder: String) -> String? {
+    nonisolated private static func readClaudeRows(folder: String) -> [(Date, String)] {
+        guard let file = directory(folder)?.appendingPathComponent("usagerings-widget.csv"),
+              let contents = try? String(contentsOf: file, encoding: .utf8) else { return [] }
+        let lines = contents.split(whereSeparator: \.isNewline)
+        guard let first = lines.first, first == header else { return [] }
+        let formatter = ISO8601DateFormatter()
+        var result: [(Date, String)] = []
+        for line in lines.dropFirst() {
+            let fields = line.split(separator: ",", omittingEmptySubsequences: false)
+            guard fields.count == 8 else { return [] }
+            guard fields[0] == "claude", fields[5] == "available" else { continue }
+            guard ["session", "weekly", "daily", "monthly"].contains(fields[1]),
+                  let slot = Int(fields[2]), slot > 0,
+                  let percent = Int(fields[3]), (0...100).contains(percent),
+                  let reset = formatter.date(from: String(fields[4])),
+                  fields[6].isEmpty || formatter.date(from: String(fields[6])) != nil,
+                  ["healthy", "warning", "critical"].contains(fields[7]) else { continue }
+            result.append((reset, String(line)))
+        }
+        return result
+    }
+
+    nonisolated static func write(_ rows: [WidgetFeedRow], folder: String, savedClaude: [String] = []) -> String? {
         guard let url = directory(folder) else { return "絶対パスまたは ~/ で始まるパスを入力してください" }
         var isDirectory: ObjCBool = false
         guard FileManager.default.fileExists(atPath: url.path, isDirectory: &isDirectory), isDirectory.boolValue else {
@@ -224,17 +264,23 @@ final class WidgetFeed {
         }
         do {
             let file = url.appendingPathComponent("usagerings-widget.csv")
-            try Data(csv(rows).utf8).write(to: file, options: .atomic)
+            try Data(csv(rows, savedClaude: savedClaude).utf8).write(to: file, options: .atomic)
             return nil
         } catch {
             return "フォルダに書き込めません"
         }
     }
 
-    nonisolated static func csv(_ rows: [WidgetFeedRow]) -> String {
+    nonisolated static func csv(_ rows: [WidgetFeedRow], savedClaude: [String] = []) -> String {
         let formatter = ISO8601DateFormatter()
-        var output = "provider,window,slot,remaining_percent,reset_at,status,observed_at,tone\n"
+        var output = header + "\n"
+        var wroteSavedClaude = false
         for row in rows {
+            if row.reading.provider == "claude", !savedClaude.isEmpty {
+                if !wroteSavedClaude { output += savedClaude.joined(separator: "\n") + "\n" }
+                wroteSavedClaude = true
+                continue
+            }
             let reading = row.reading
             let observed = row.observedAt.map(formatter.string(from:)) ?? ""
             let provider = reading.provider

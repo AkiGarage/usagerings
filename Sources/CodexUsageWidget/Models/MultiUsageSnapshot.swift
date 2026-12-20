@@ -98,6 +98,7 @@ struct ProviderSection: Equatable, Sendable, Identifiable {
     /// Log profile slots (A/B), with no verified link to a quota account.
     var claudeProfileBlocks: [Int: ClaudeBlock] = [:]
     var accounts: [ProviderAccount] = []
+    var claudePending = false
     var claudeRemoteFailureText: String? = nil
     var claudeRemoteSlot: Int? = 1
     var claudeProfileLabels: [Int: String] = [:]
