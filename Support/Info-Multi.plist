@@ -24,8 +24,6 @@
 	<string>14.0</string>
 	<key>LSUIElement</key>
 	<true/>
-	<key>NSAppleEventsUsageDescription</key>
-	<string>UsageRings は、ログイン済み Chrome のバックグラウンドタブで gemini.google.com/usage の使用量表示だけを読み取ります。他のタブの操作・移動・内容の読み取りはしません。</string>
 	<key>NSHighResolutionCapable</key>
 	<true/>
 	<key>NSPrincipalClass</key>

@@ -117,6 +117,7 @@ final class ClaudeCLIUsage: Sendable {
         var section: ProviderSection?
         var fetchedAt: Date?
         var attemptedAt: Date?
+        var verifiedLogin: (at: Date, check: LoginCheck)?
         /// Identity CodexBar reported for this folder (salted digest only).
         var sourceID: AccountID?
         /// Last verified organization UUID for this folder (in memory only, never logged).
@@ -311,7 +312,7 @@ final class ClaudeCLIUsage: Sendable {
         var environment = profileEnvironment
         environment["CLAUDE_CONFIG_DIR"] = configDir ?? ""
         guard let result = try? await SubprocessRunner(executableURL: URL(fileURLWithPath: path),
-                                                      timeout: 5, environment: environment).run(["auth", "status", "--json"]) else {
+                                                      timeout: 15, environment: environment).run(["auth", "status", "--json"]) else {
             return LoginCheck(status: .unverified)
         }
         let status = loginStatus(result, expectedDir: configDir ?? NSHomeDirectory() + "/.claude")
@@ -404,7 +405,7 @@ final class ClaudeCLIUsage: Sendable {
             if !due.isEmpty, !s.refreshing {
                 s.refreshing = true
                 let generation = s.generation
-                s.task = Task.detached { [self] in await self.runRefresh(due, timeZone: timeZone, generation: generation) }
+                s.task = Task.detached { [self] in await self.runRefresh(due, timeZone: timeZone, generation: generation, reuseLogin: true) }
             }
             return (s.entries, s.grantsRetryAt, old)
         }
@@ -480,7 +481,7 @@ final class ClaudeCLIUsage: Sendable {
     }
 
     private func runRefresh(_ accounts: [ClaudeCLIAccount], timeZone: TimeZone, generation: Int,
-                            now: @Sendable () -> Date = Date.init) async {
+                            reuseLogin: Bool = false, now: @Sendable () -> Date = Date.init) async {
         for account in accounts {  // sequential: one `claude` probe at a time
             guard !Task.isCancelled, isCurrent(generation) else { return }
             let started = now()
@@ -490,7 +491,14 @@ final class ClaudeCLIUsage: Sendable {
             var failure: (reason: UsageFailureReason, exitCode: Int32?, message: String, rateLimited: Bool)?
             // Default login: blank value strips any inherited CLAUDE_CONFIG_DIR (see SubprocessRunner).
             var env = ["CLAUDE_CONFIG_DIR": account.configDir ?? ""]
-            let check = await loginProbe?(account.configDir) ?? LoginCheck(status: .loggedIn)
+            let verified = state.withLock { $0.entries[Self.key(account)]?.verifiedLogin }
+            let check: LoginCheck
+            let reuse = reuseLogin && verified.map { (0..<180).contains(started.timeIntervalSince($0.at)) } == true
+            if reuse, let verified {
+                check = verified.check
+            } else {
+                check = await loginProbe?(account.configDir) ?? LoginCheck(status: .loggedIn)
+            }
             let login = check.status
             env["CLAUDE_CLI_PATH"] = check.executable
             guard !Task.isCancelled, isCurrent(generation) else { return }
@@ -498,7 +506,7 @@ final class ClaudeCLIUsage: Sendable {
                 if login == .loggedOut {
                     failure = (.logout, nil, Self.loginRequired, false)
                 } else if login == .unverified {
-                    failure = (.other, nil, "Claude Code のログイン状態を確認できません", false)
+                    failure = (.transport, nil, "Claude Code のログイン状態を確認できません", false)
                 } else {
                     let result = try await runner(Self.arguments, env)
                     if result.timedOut {
@@ -538,6 +546,11 @@ final class ClaudeCLIUsage: Sendable {
                 guard s.generation == generation else { return false }
                 var entry = s.entries[Self.key(account)] ?? Entry()
                 entry.attemptedAt = started
+                if profileUnavailable {
+                    entry.verifiedLogin = nil
+                } else if !reuse {
+                    entry.verifiedLogin = (started, check)
+                }
                 if let parsedValue {
                     if entry.sourceID != reportedValue {
                         entry.grants = nil
@@ -566,10 +579,13 @@ final class ClaudeCLIUsage: Sendable {
                         entry.failureMessage = failureValue.message
                     }
                     if profileUnavailable {
-                        entry.section = nil
-                        entry.fetchedAt = nil
-                        entry.sourceID = nil
-                        entry.maskedEmail = nil
+                        // A failed check cannot authorize ticket reads. Only logout invalidates usage.
+                        if failureValue.reason == .logout {
+                            entry.section = nil
+                            entry.fetchedAt = nil
+                            entry.sourceID = nil
+                            entry.maskedEmail = nil
+                        }
                         entry.grants = nil
                         entry.lastLoadedOAuthGrants = nil
                         entry.grantsRateLimitStreak = 0
@@ -717,7 +733,13 @@ final class ClaudeCLIUsage: Sendable {
                 )
             }
             let age = entry?.fetchedAt.map { now.timeIntervalSince($0) } ?? .infinity
-            guard let cached = entry?.section, age < maxCacheAge else {
+            var candidate = entry?.section
+            let retaining = entry?.failureReason?.isTransient == true
+            if retaining {
+                candidate?.windows.removeAll { ($0.resetAt ?? .distantPast) <= now }
+            }
+            guard let cached = candidate, !cached.windows.isEmpty,
+                  age < maxCacheAge else {
                 let message = entry?.failureMessage
                 anyFailure = anyFailure || message != nil
                 let text = message ?? (entry?.attemptedAt == nil ? "取得中…" : "使用量の再取得を待っています")
@@ -741,6 +763,7 @@ final class ClaudeCLIUsage: Sendable {
             var item = ProviderAccount(index: index, id: id)
             if fromCache, let fetched = entry?.fetchedAt {
                 item.isStale = true
+                item.failureReason = entry?.failureReason
                 item.failureText = previousValueText(fetched, now: now)
             }
             combined.accounts.append(item)

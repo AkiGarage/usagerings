@@ -99,6 +99,7 @@ final class MultiUsageStore: ObservableObject {
     private let widgetFeed = WidgetFeed()
     private var cloudSender: CloudSnapshotSender?
     private var refreshTask: Task<Void, Never>?
+    private var refreshActivity: NSObjectProtocol?
     private var claudeActivityTask: Task<Void, Never>?
     private var opacityHUDTask: Task<Void, Never>?
     /// Per-instance so tests can shorten the HUD lifetime without affecting other stores.
@@ -113,7 +114,7 @@ final class MultiUsageStore: ObservableObject {
     private var wakeObservers: [NSObjectProtocol] = []
     /// Injected for tests.
     var resetClock: () -> Date = { Date() }
-    /// Gemini app quota: read from Aki's open Chrome usage tab on its own activity schedule,
+    /// Gemini app quota: read from a temporary Aside tab on its own activity schedule,
     /// never by the regular or reset refresh (those make no Gemini request at all).
     private(set) var geminiMonitor: GeminiAppUsageMonitor?
 
@@ -148,6 +149,10 @@ final class MultiUsageStore: ObservableObject {
     }
 
     func start() {
+        if case .live = dataSource, refreshActivity == nil {
+            refreshActivity = ProcessInfo.processInfo.beginActivity(
+                options: .userInitiatedAllowingIdleSystemSleep, reason: "Refresh UsageRings menu bar and widget readings")
+        }
         resetSchedulingEnabled = true
         if geminiMonitor == nil, case .live = dataSource, preferences != nil, NSClassFromString("XCTestCase") == nil {
             let monitor = GeminiAppUsageMonitor()
@@ -269,6 +274,10 @@ final class MultiUsageStore: ObservableObject {
     }
 
     func stop() {
+        if let refreshActivity {
+            ProcessInfo.processInfo.endActivity(refreshActivity)
+            self.refreshActivity = nil
+        }
         stopGeneration &+= 1
         queuedFullRefresh = false
         // Keep the in-flight slot occupied until its CLI fetch actually finishes.
@@ -343,9 +352,18 @@ final class MultiUsageStore: ObservableObject {
             let cloudDataComplete = disabled.isDisjoint(with: [.codex, .claude, .grok])
             // Profile notices and CLI windows must use the same slot order throughout this fetch.
             let claudeAccounts = disabled.contains(.claude) ? [] : configuredClaudeAccounts
+            // An early result must not overwrite saved Claude rows before the first CLI result.
+            if service.claudeUsage != nil, !disabled.contains(.claude), preferences?.disabledProviders.contains(.claude) == false,
+               rawSnapshot?.sections.contains(where: { $0.provider == .claude }) != true {
+                let pending = MultiUsageSnapshot(sections: [MultiUsageService.claudePendingSection], codexSnapshot: nil, updatedAt: Date())
+                _ = widgetFeed.update(pending, targets: [.claude], partial: true)
+            }
             let generation = stopGeneration
             Task {
-                let snapshot = await service.fetchAll(disabled: disabled, claudeAccounts: claudeAccounts)
+                let snapshot = await service.fetchAll(disabled: disabled, claudeAccounts: claudeAccounts) { part, provider in
+                    guard generation == self.stopGeneration else { return }
+                    self.apply(part, targets: [provider], partial: true, claudeAccounts: claudeAccounts, interim: true)
+                }
                 guard generation == self.stopGeneration else {
                     // Only a full request made after stop() may restart the store.
                     self.isRefreshing = false
@@ -372,12 +390,14 @@ final class MultiUsageStore: ObservableObject {
     }
 
     func apply(_ fetched: MultiUsageSnapshot, targets: Set<ProviderID>, partial: Bool = false,
-               cloudDataComplete: Bool = true, claudeAccounts: [ClaudeCLIAccount]? = nil) {
+               cloudDataComplete: Bool = true, claudeAccounts: [ClaudeCLIAccount]? = nil, interim: Bool = false) {
         // The CLI may have finished while fetchAll was awaiting other providers.
         var snapshot = fetched
         if targets.contains(.claude) {
             snapshot = withLatestClaude(in: fetched, accounts: claudeAccounts, now: Date(), updatedAt: fetched.updatedAt) ?? fetched
         }
+        // Resolve legacy account choices before publishing the first visible result.
+        if interim { preferences?.reconcileAccounts(in: snapshot) }
         if partial, let previous = rawSnapshot {
             // Untouched providers keep their current sections and Codex snapshot.
             let sections = previous.sections.filter { !targets.contains($0.provider) }
@@ -387,15 +407,23 @@ final class MultiUsageStore: ObservableObject {
                                           updatedAt: fetched.updatedAt, hiddenProviders: previous.hiddenProviders)
         }
         snapshot = Self.withGemini(geminiMonitor?.section ?? rawSnapshot?.sections.first { $0.provider == .gemini }, in: snapshot)
-        preferences?.reconcileAccounts(in: snapshot)
+        if !interim { preferences?.reconcileAccounts(in: snapshot) }
         preferences?.reconcileProviders(in: snapshot)
         var displaySnapshot = Self.retainingStaleValues(in: snapshot, previous: rawSnapshot, now: Date())
         // Gemini keeps its own observation times and stale marking.
         displaySnapshot = Self.withGemini(snapshot.sections.first { $0.provider == .gemini }, in: displaySnapshot)
         rawSnapshot = displaySnapshot
-        if targets.contains(.claude) { updateClaudeChoice(from: snapshot, now: Date()) }
-        self.snapshot = visible(displaySnapshot)
-        if let preferences { widgetFeed.offer(snapshot, preferences: preferences, targets: targets, partial: partial) }
+        if !interim, targets.contains(.claude) { updateClaudeChoice(from: snapshot, now: Date()) }
+        let next = visible(displaySnapshot)
+        if next != self.snapshot { self.snapshot = next }
+        if let preferences, !interim || !targets.isDisjoint(with: WidgetFeed.providers) {
+            let enabled = targets.subtracting(preferences.disabledProviders)
+            let feedSnapshot = MultiUsageSnapshot(sections: snapshot.sections.filter { enabled.contains($0.provider) },
+                                                  codexSnapshot: nil, updatedAt: snapshot.updatedAt)
+            widgetFeed.offer(feedSnapshot, preferences: preferences, targets: targets.union(preferences.disabledProviders), partial: partial)
+        }
+        // Keep the refresh slot and queued requests until the complete batch is available.
+        if interim { return }
         if preferences?.cloudSyncEnabled == true, preferences?.cloudSyncStopping == false {
             // The sender gets the fresh observation (not retained stale values).
             if cloudDataComplete { cloudSender?.offer(snapshot) } else if !partial { refresh() }

@@ -48,57 +48,66 @@ struct MultiUsageService: Sendable {
         disabled: Set<ProviderID> = [],
         claudeAccounts: [ClaudeCLIAccount]? = nil,
         timeZone: TimeZone = .current,
-        calendar: Calendar = .current
+        calendar: Calendar = .current,
+        onProvider: (@MainActor @Sendable (MultiUsageSnapshot, ProviderID) -> Void)? = nil
     ) async -> MultiUsageSnapshot {
-        async let antigravity = fetchProviderUnlessDisabled(.antigravity, disabled: disabled, now: now, timeZone: timeZone, calendar: calendar)
-        async let grok = fetchProviderUnlessDisabled(.grok, disabled: disabled, now: now, timeZone: timeZone, calendar: calendar)
-        async let codex = fetchProviderUnlessDisabled(.codex, disabled: disabled, now: now, timeZone: timeZone, calendar: calendar)
-        async let zai = fetchProviderUnlessDisabled(.zai, disabled: disabled, now: now, timeZone: timeZone, calendar: calendar)
-        async let minimax = fetchProviderUnlessDisabled(.minimax, disabled: disabled, now: now, timeZone: timeZone, calendar: calendar)
-        async let kimi = fetchProviderUnlessDisabled(.kimi, disabled: disabled, now: now, timeZone: timeZone, calendar: calendar)
-        async let deepseek = fetchProviderUnlessDisabled(.deepseek, disabled: disabled, now: now, timeZone: timeZone, calendar: calendar)
-        async let opendesign = fetchOpenDesignUnlessDisabled(disabled: disabled, now: now)
-        async let tickets = disabled.contains(.zai) ? nil : zaiTicketClient?.fetch()
         let cliAccounts = disabled.contains(.claude) ? [] : (claudeAccounts ?? ClaudeCLIAccountSettings.load())
-        async let blocks = disabled.contains(.claude) ? nil : claudeRateLimitMonitor?.blocks(now: now, cliAccounts: cliAccounts)
-        let (codexResult, zaiResult, openDesignResult, ticketResult, blockResult) =
-            await (codex, zai, opendesign, tickets, blocks)
-        let cliClaude = disabled.contains(.claude) ? nil : claudeCLI?.section(accounts: cliAccounts, now: now, timeZone: timeZone)
-        var proxy = await [antigravity.section, grok.section]
-        if !disabled.contains(.claude) {
-            if claudeCLI != nil {
-                proxy.append(cliClaude?.section ?? Self.claudePendingSection)
-            } else {
-                proxy.append(await fetchProvider(.claude, now: now, timeZone: timeZone, calendar: calendar).section)
-            }
-        }
-        let sshFailure = disabled.contains(.claude) ? nil : await claudeRateLimitMonitor?.remoteFailureText()
-        let dynamicMapping = (claudeRateLimitMonitor?.useDynamicCLIAccounts == true && !cliAccounts.isEmpty)
-            ? ClaudeRateLimitMonitor.accounts(home: FileManager.default.homeDirectoryForCurrentUser, cliAccounts: cliAccounts)
-            : nil
-        let profileLabels = Dictionary(uniqueKeysWithValues: cliAccounts.enumerated().map { ($0.offset, $0.element.label) })
-        let proxyWithBlocks = proxy.map { section in
-            var section = section
-            if section.provider == .claude {
-                section.claudeProfileBlocks = blockResult ?? [:]
-                section.claudeRemoteFailureText = sshFailure
-                if let dynamicMapping {
-                    section.claudeRemoteSlot = dynamicMapping.remoteSlot
-                    section.claudeProfileLabels = profileLabels
+        return await withTaskGroup(of: ProviderResult.self) { group in
+            for provider in ProviderID.allCases where provider != .gemini {
+                if provider == .claude && disabled.contains(.claude) { continue }
+                group.addTask {
+                    switch provider {
+                    case .claude:
+                        return await fetchClaude(cliAccounts, now: now, timeZone: timeZone, calendar: calendar)
+                    case .opendesign:
+                        let section = await fetchOpenDesignUnlessDisabled(disabled: disabled, now: now)
+                        return ProviderResult(provider: provider, section: section, codexSnapshot: nil)
+                    case .zai:
+                        async let tickets = disabled.contains(.zai) ? nil : zaiTicketClient?.fetch()
+                        let result = await fetchProviderUnlessDisabled(provider, disabled: disabled, now: now,
+                                                                       timeZone: timeZone, calendar: calendar)
+                        var section = result.section
+                        if section.accounts.count <= 1 { section.zaiResetTickets = await tickets }
+                        return ProviderResult(provider: provider, section: section, codexSnapshot: nil)
+                    default:
+                        return await fetchProviderUnlessDisabled(provider, disabled: disabled, now: now,
+                                                                 timeZone: timeZone, calendar: calendar)
+                    }
                 }
             }
-            return section
+            var sections: [ProviderSection] = []
+            var codex: UsageSnapshot?
+            for await result in group {
+                sections.append(result.section)
+                if result.provider == .codex { codex = result.codexSnapshot }
+                if !disabled.contains(result.provider), let onProvider {
+                    let partial = MultiUsageSnapshot(sections: [result.section], codexSnapshot: result.codexSnapshot, updatedAt: now)
+                    await onProvider(partial, result.provider)
+                }
+            }
+            let ordered = MultiUsageSnapshot.ordered(sections)
+            Self.writeWindowDump(ordered)
+            return MultiUsageSnapshot(sections: ordered, codexSnapshot: codex, updatedAt: now)
         }
-        var zaiSection = zaiResult.section
-        zaiSection.zaiResetTickets = zaiSection.accounts.count > 1 ? nil : ticketResult
-        let additional = await [minimax.section, kimi.section, deepseek.section, openDesignResult]
-        let sections = MultiUsageSnapshot.ordered([codexResult.section, zaiSection] + additional + proxyWithBlocks)
-        Self.writeWindowDump(sections)
-        return MultiUsageSnapshot(
-            sections: sections,
-            codexSnapshot: codexResult.codexSnapshot,
-            updatedAt: now
-        )
+    }
+
+    private func fetchClaude(_ accounts: [ClaudeCLIAccount], now: Date,
+                             timeZone: TimeZone, calendar: Calendar) async -> ProviderResult {
+        async let blocks = claudeRateLimitMonitor?.blocks(now: now, cliAccounts: accounts)
+        var section: ProviderSection
+        if let claudeCLI {
+            section = claudeCLI.section(accounts: accounts, now: now, timeZone: timeZone)?.section ?? Self.claudePendingSection
+        } else {
+            section = await fetchProvider(.claude, now: now, timeZone: timeZone, calendar: calendar).section
+        }
+        section.claudeProfileBlocks = await blocks ?? [:]
+        section.claudeRemoteFailureText = await claudeRateLimitMonitor?.remoteFailureText()
+        if claudeRateLimitMonitor?.useDynamicCLIAccounts == true, !accounts.isEmpty {
+            let mapping = ClaudeRateLimitMonitor.accounts(home: FileManager.default.homeDirectoryForCurrentUser, cliAccounts: accounts)
+            section.claudeRemoteSlot = mapping.remoteSlot
+            section.claudeProfileLabels = Dictionary(uniqueKeysWithValues: accounts.enumerated().map { ($0.offset, $0.element.label) })
+        }
+        return ProviderResult(provider: .claude, section: section, codexSnapshot: nil)
     }
 
     private static func writeWindowDump(_ sections: [ProviderSection]) {

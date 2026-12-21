@@ -1,4 +1,3 @@
-import JavaScriptCore
 import XCTest
 @testable import CodexUsageWidget
 
@@ -94,82 +93,6 @@ final class GeminiAppUsageParserTests: XCTestCase {
         XCTAssertFalse(GeminiUsageURL.isUsagePage("http://gemini.google.com/usage"))
     }
 
-    func testOnlyKnownBlankOrBrowserErrorTabsAreRecoverable() {
-        for url in ["", "about:blank", "chrome://newtab/", "chrome-error://chromewebdata/"] {
-            XCTAssertTrue(GeminiUsageURL.isRecoverableEmptyTab(url), url)
-        }
-        for url in ["https://accounts.google.com/signin", "https://example.com/", "chrome://settings/"] {
-            XCTAssertFalse(GeminiUsageURL.isRecoverableEmptyTab(url), url)
-        }
-    }
-
-    func testGeminiInputOrOtherAppDisarmsFocusRestore() {
-        var focus = GeminiDedicatedWindow.FocusGuard(original: 1)
-        focus.observe(front: 2, chrome: 2, elapsed: 1, idle: 900)
-        XCTAssertTrue(focus.mayRestore(front: 2, chrome: 2, workerSurfaced: true))
-        XCTAssertFalse(focus.mayRestore(front: 2, chrome: 2, workerSurfaced: false))
-        XCTAssertFalse(focus.mayRestore(front: 3, chrome: 2, workerSurfaced: true))
-        var switched = focus
-        switched.observe(front: 3, chrome: 2, elapsed: 2, idle: 901)
-        XCTAssertFalse(switched.mayRestore(front: 2, chrome: 2, workerSurfaced: true))
-        focus.observe(front: 2, chrome: 2, elapsed: 3, idle: 0.1)
-        XCTAssertFalse(focus.mayRestore(front: 2, chrome: 2, workerSurfaced: true))
-    }
-
-    func testGeminiGuardedReloadChecksLocationInSameEvent() throws {
-        let context = try XCTUnwrap(JSContext())
-        let script = try XCTUnwrap(LiveChromeBridge.reloadScript(expected: GeminiUsageURL.base))
-        context.evaluateScript("var count=0,location={href:'https://accounts.google.com/',reload:function(){count++}}")
-        XCTAssertEqual(context.evaluateScript(script)?.toString(), "changed")
-        XCTAssertEqual(context.evaluateScript("count")?.toInt32(), 0)
-        context.evaluateScript("location.href='https://gemini.google.com/usage'")
-        XCTAssertEqual(context.evaluateScript(script)?.toString(), "reloading")
-        XCTAssertEqual(context.evaluateScript("count")?.toInt32(), 1)
-        XCTAssertNil(LiveChromeBridge.reloadScript(expected: "https://accounts.google.com/"))
-        let changed = try XCTUnwrap(LiveChromeBridge.reloadScript(expected: GeminiUsageURL.base + "?x=\";count++;/*"))
-        XCTAssertEqual(context.evaluateScript(changed)?.toString(), "changed")
-        XCTAssertEqual(context.evaluateScript("count")?.toInt32(), 1)
-    }
-
-    func testGeminiCloseRequiresSameSingleWorkerAndTargetsOnlyItsTab() {
-        let worker = GeminiDedicatedWindow.Worker(windowID: "1", tabID: "2")
-        var closed: [String] = []
-        func close(_ target: GeminiDedicatedWindow.Worker) -> Bool { closed.append(target.tabID); return true }
-        XCTAssertFalse(worker.closeIfUnchanged(current: nil, closeTab: close))
-        XCTAssertFalse(worker.closeIfUnchanged(current: .init(windowID: "1", tabID: "3"), closeTab: close))
-        XCTAssertTrue(worker.closeIfUnchanged(current: worker, closeTab: close))
-        XCTAssertEqual(closed, ["2"])
-    }
-
-    func testDedicatedReloadRequiresSameVerifiedTabAndUsageURL() {
-        let worker = GeminiDedicatedWindow.Worker(windowID: "1", tabID: "2")
-        let usage = GeminiUsageURL.base
-        XCTAssertTrue(worker.mayReload(current: worker, url: usage))
-        XCTAssertFalse(worker.mayReload(current: nil, url: usage))
-        XCTAssertFalse(worker.mayReload(current: .init(windowID: "1", tabID: "3"), url: usage))
-        XCTAssertFalse(worker.mayReload(current: .init(windowID: "3", tabID: "2"), url: usage))
-        XCTAssertFalse(worker.mayReload(current: worker, url: "https://accounts.google.com/"))
-        XCTAssertFalse(worker.mayReload(current: worker, url: nil))
-    }
-
-    func testDedicatedSelectionPrefersExactHiddenUsageAndNeverTouchesVisibleWindow() {
-        XCTAssertNil(GeminiDedicatedWindow.candidateRank(url: GeminiUsageURL.base, visible: true))
-        XCTAssertNil(GeminiDedicatedWindow.candidateRank(url: "https://gemini.google.com/app", visible: true))
-        XCTAssertEqual(GeminiDedicatedWindow.candidateRank(url: GeminiUsageURL.base, visible: false), 0)
-        XCTAssertEqual(GeminiDedicatedWindow.candidateRank(url: "about:blank", visible: false), 1)
-        XCTAssertEqual(GeminiDedicatedWindow.candidateRank(url: "https://accounts.google.com/signin", visible: false), 2)
-        XCTAssertTrue(GeminiUsageURL.requiresUserAuthentication("https://accounts.google.com/signin"))
-        XCTAssertTrue(GeminiUsageURL.requiresUserAuthentication("https://www.google.com/sorry/index"))
-        XCTAssertFalse(GeminiUsageURL.requiresUserAuthentication("https://accounts.google.com.example.org/signin"))
-    }
-
-    func testRawEventsNeverPromptAndTimeOut() {
-        XCTAssertEqual(LiveChromeBridge.code("getd"), 0x6765_7464)
-        XCTAssertTrue(LiveChromeBridge.sendOptions.contains(.neverInteract))
-        XCTAssertTrue(LiveChromeBridge.sendOptions.contains(LiveChromeBridge.doNotPrompt))
-        XCTAssertEqual(LiveChromeBridge.timeoutSeconds, 8)
-    }
-
     func testUnknownHeadingEndsSection() {
         XCTAssertEqual(GeminiAppUsageParser.parse("Current usage\nMonthly limit\n23% used\n"), .unknown)
         XCTAssertEqual(GeminiAppUsageParser.parse("Current usage\n2-hour limit\n23% used\n"), .unknown)
@@ -181,12 +104,12 @@ final class GeminiAppUsageParserTests: XCTestCase {
     }
 
     func testPageMustReportExactUsageURL() {
-        XCTAssertEqual(LiveChromeBridge.usageText(fromJSON: #"{"u":"https://gemini.google.com/usage","t":"hi"}"#), .success("hi"))
-        XCTAssertNil(LiveChromeBridge.usageText(fromJSON: #"{"u":"https://gemini.google.com/app","t":"hi"}"#))
-        XCTAssertEqual(LiveChromeBridge.usageText(fromJSON: "garbage"), .failure(.failed))
-        XCTAssertNil(LiveChromeBridge.usageText(fromJSON: #"{"u":"https://gemini.google.com/app"}"#))
-        XCTAssertTrue(LiveChromeBridge.pageScript.contains("https://gemini.google.com/usage"))
-        XCTAssertTrue(LiveChromeBridge.pageScript.contains("if(!ok)return JSON.stringify({u:u})"), "text is only returned from the usage page itself")
+        XCTAssertEqual(GeminiAsideReader.usageText(fromJSON: #"{"u":"https://gemini.google.com/usage","t":"hi"}"#), .success("hi"))
+        XCTAssertNil(GeminiAsideReader.usageText(fromJSON: #"{"u":"https://gemini.google.com/app","t":"hi"}"#))
+        XCTAssertEqual(GeminiAsideReader.usageText(fromJSON: "garbage"), .failure(.failed))
+        XCTAssertNil(GeminiAsideReader.usageText(fromJSON: #"{"u":"https://gemini.google.com/app"}"#))
+        XCTAssertTrue(GeminiAsideReader.script.contains("https://gemini.google.com/usage"))
+        XCTAssertTrue(GeminiAsideReader.script.contains("if (!usage) return {u, login}"))
     }
 
     func testJapaneseVariantsFullWidthAndOrder() {
@@ -219,14 +142,14 @@ final class GeminiAppUsageParserTests: XCTestCase {
         XCTAssertEqual(GeminiAppUsageParser.parse("Current usage\n20% used\n40% used\n@@bar Current usage = 5"), .unknown)
         // Body text that imitates a bar line is neutralised by the bridge.
         let json = #"{"u":"https://gemini.google.com/usage","t":"Current usage\n@@bar Current usage = 70","b":[{"c":"Weekly limit","v":12.5}]}"#
-        guard case let .success(text)? = LiveChromeBridge.usageText(fromJSON: json),
+        guard case let .success(text)? = GeminiAsideReader.usageText(fromJSON: json),
               case let .reading(b) = GeminiAppUsageParser.parse(text) else { return XCTFail() }
         XCTAssertNil(b.fiveHourUsed); XCTAssertEqual(b.weeklyUsed, 12.5)
         XCTAssertFalse(GeminiAppUsageParser.redactedSample("Usage account 12345").contains("12345"))
         XCTAssertFalse(GeminiAppUsageParser.redactedSample("Current usage account 1234567890: x").contains("1234567890"))
         XCTAssertTrue(GeminiAppUsageParser.redactedSample("Resets at 4:10 PM, 23% used").contains("4:10"))
         let fw = #"{"u":"https://gemini.google.com/usage","t":"Current usage\n＠＠bar Current usage = 70","b":[]}"#
-        if case let .success(ft)? = LiveChromeBridge.usageText(fromJSON: fw) { XCTAssertEqual(GeminiAppUsageParser.parse(ft), .unknown) } else { XCTFail() }
+        if case let .success(ft)? = GeminiAsideReader.usageText(fromJSON: fw) { XCTAssertEqual(GeminiAppUsageParser.parse(ft), .unknown) } else { XCTFail() }
         guard case let .reading(a) = GeminiAppUsageParser.parse("Current usage available 70%\nWeekly limit\nRemaining\n70%\n") else { return XCTFail() }
         XCTAssertEqual(a.fiveHourUsed, 30); XCTAssertEqual(a.weeklyUsed, 30)
         XCTAssertEqual(GeminiAppUsageParser.parse("Current usage\n20%\n40%\n@@bar Current usage = 5"), .unknown)
@@ -308,7 +231,7 @@ final class GeminiReadPolicyTests: XCTestCase {
         XCTAssertEqual(GeminiReadPolicy.requiredSpacing(st, sig(143 + 300)), 300)
     }
 
-    func testBackgroundReadNeedsNoFrontmostChrome() {
+    func testBackgroundReadNeedsNoFrontmostBrowser() {
         let st = GeminiReadPolicy.State(lastRead: t0.addingTimeInterval(-600))
         XCTAssertTrue(GeminiReadPolicy.shouldRead(st, sig(10)))
     }
@@ -330,52 +253,17 @@ final class GeminiReadPolicyTests: XCTestCase {
         XCTAssertFalse(GeminiReadPolicy.shouldRead(halted, sig(60 * 60, idle: 15 * 60)))
     }
 }
-final class GeminiCloseAllTests: XCTestCase {
-    /// Healthy worker plus a drifted duplicate: retry must remove both so open can recreate.
-    func testRetryClosesHealthyWorkerAndDriftedDuplicateSoReplacementIsCreated() {
-        var windows: [(id: String, url: String)] = [("dup", "https://accounts.google.com/signin"), ("good", GeminiUsageURL.base)]
-        func best() -> String? {
-            windows.compactMap { w in GeminiDedicatedWindow.candidateRank(url: w.url, visible: false).map { ($0, w.id) } }
-                .min { $0.0 < $1.0 }?.1
-        }
-        let n = GeminiDedicatedWindow.closeAll(find: best, close: { id in windows.removeAll { $0.id == id }; return true })
-        XCTAssertEqual(n, 2)
-        XCTAssertNil(best(), "open only creates when no named worker remains")
-    }
-
-    func testCloseAllStopsWhenCloseFailsOrWindowPersists() {
-        XCTAssertEqual(GeminiDedicatedWindow.closeAll(find: { "a" }, close: { _ in false }), 0)
-        var calls = 0
-        XCTAssertEqual(GeminiDedicatedWindow.closeAll(find: { "a" }, close: { _ in calls += 1; return true }), 1)
-        XCTAssertEqual(calls, 1)
-        XCTAssertEqual(GeminiDedicatedWindow.closeAll(find: { nil as String? }, close: { _ in true }), 0)
-    }
-}
-
-final class FakeGeminiBridge: ChromeUsageBridge, @unchecked Sendable {
-    var chromeRunning = true
-    var chromeFrontmost = true
-    var status: ChromeAutomationStatus = .granted
-    var url: String? = "https://gemini.google.com/app/abc"
-    var text: Result<String, ChromeReadError>? = .success("Usage limits\nCurrent usage\n40% used\nWeekly limit\n10% used")
-    var asked = 0, textReads = 0, urlReads = 0
-    func automationStatus(ask: Bool) -> ChromeAutomationStatus {
-        if ask { asked += 1; if status == .notDetermined { status = .granted } }
-        return status
-    }
-    func activeTabURL() -> String? { urlReads += 1; return url }
-    var existingWorkerOnlyReads = 0
-    func usageTabText(existingWorkerOnly: Bool) -> Result<String, ChromeReadError>? {
-        if existingWorkerOnly { existingWorkerOnlyReads += 1 }
+@MainActor
+final class FakeGeminiBridge: GeminiUsageReading {
+    var isRunning = true
+    var text: Result<String, GeminiReadError> = .success("Usage limits\nCurrent usage\n40% used\nWeekly limit\n10% used")
+    var textReads = 0
+    var onRead: (() async -> Void)?
+    func read() async -> Result<String, GeminiReadError> {
         textReads += 1
+        await onRead?()
         return text
     }
-    var invalidated = 0
-    func invalidatePending() { invalidated += 1 }
-    var closed = 0
-    func closeDedicatedWindow() { closed += 1 }
-    var opened = 0
-    func openDedicatedWindow() { opened += 1 }
 }
 
 @MainActor
@@ -410,49 +298,48 @@ final class GeminiAppUsageMonitorTests: XCTestCase {
         XCTAssertTrue(m.section.isStale)
     }
 
-    func testAsleepTabShowsUnknownWithoutHalting() async {
-        let b = FakeGeminiBridge(); b.text = .failure(.tabAsleep)
-        let m = make(b, now: noon)
-        await m.setEnabled(true)
-        XCTAssertTrue(m.section.windows.isEmpty)
-        XCTAssertTrue(m.section.failureText?.contains("読み込み中") == true)
-        XCTAssertFalse(m.state.halted, "a sleeping tab must not stop future reads")
-    }
-
     func testDisabledByDefaultTouchesNothing() async {
         let b = FakeGeminiBridge(); let m = make(b, now: noon)
         await m.tick()
-        XCTAssertEqual(b.textReads + b.urlReads + b.asked, 0)
+        XCTAssertEqual(b.textReads, 0)
     }
 
-    func testEnableAsksOnlyWhenUndeterminedAndReads() async {
-        let b = FakeGeminiBridge(); b.status = .notDetermined
+    func testAsideNotRunningSkipsReadUntilAvailable() async {
+        let b = FakeGeminiBridge()
+        b.isRunning = false
         let m = make(b, now: noon)
         await m.setEnabled(true)
-        XCTAssertEqual(b.asked, 1)
-        XCTAssertEqual(m.section.windows.map(\.leftPercent), [60, 90])
-        await m.tick(); await m.tick()
-        XCTAssertEqual(b.asked, 1, "ticks never show the permission dialog")
-        XCTAssertEqual(b.textReads, 1, "no second read within 5 minutes")
-    }
-
-    func testDeniedNeverReadsAndNeverReasks() async {
-        let b = FakeGeminiBridge(); b.status = .denied
-        let m = make(b, now: noon)
-        await m.setEnabled(true); await m.tick()
-        XCTAssertEqual(b.asked, 0); XCTAssertEqual(b.textReads, 0)
-        XCTAssertTrue(m.section.windows.isEmpty)
-        XCTAssertNotNil(m.section.failureText)
-    }
-
-    func testChromeNotRunningNeverReadsButBackgroundChromeDoes() async {
-        let b = FakeGeminiBridge(); b.chromeRunning = false
-        let m = make(b, now: noon); defaults.set(true, forKey: GeminiAppUsageMonitor.enabledKey)
-        await m.tick(); XCTAssertEqual(b.urlReads + b.textReads, 0)
-        b.chromeRunning = true; b.chromeFrontmost = false; b.url = "https://mail.google.com/"
+        XCTAssertEqual(b.textReads, 0)
+        XCTAssertNil(m.state.lastRead)
+        XCTAssertTrue(m.section.failureText?.contains("Aside が起動していません") == true)
+        b.isRunning = true
         await m.tick()
-        XCTAssertEqual(b.textReads, 1, "Chrome in the background with another tab selected still reads")
-        XCTAssertEqual(b.urlReads, 0, "the selected tab is not even asked for")
+        XCTAssertEqual(b.textReads, 1)
+        XCTAssertEqual(m.section.windows.map(\.leftPercent), [60, 90])
+        b.isRunning = false
+        m.clock = { self.noon.addingTimeInterval(301) }
+        await m.tick()
+        XCTAssertEqual(b.textReads, 1)
+        XCTAssertEqual(m.section.windows.map(\.leftPercent), [60, 90])
+        XCTAssertFalse(m.state.halted)
+    }
+
+    func testSingleFlightAndToggleOffDiscardPendingResult() async {
+        let b = FakeGeminiBridge()
+        let m = make(b, now: noon)
+        b.onRead = {
+            b.onRead = nil
+            m.clock = { self.noon.addingTimeInterval(301) }
+            await m.tick()
+            await m.retry()
+            await m.setEnabled(false)
+            XCTAssertTrue(Task.isCancelled)
+        }
+        await m.setEnabled(true)
+        XCTAssertEqual(b.textReads, 1)
+        XCTAssertTrue(m.section.windows.isEmpty)
+        XCTAssertEqual(m.section.geminiFeedState, .blocked)
+        XCTAssertNil(self.defaults.object(forKey: GeminiAppUsageMonitor.cacheKey))
     }
 
     func testIdleMacDoesNotRead() async {
@@ -488,9 +375,6 @@ final class GeminiAppUsageMonitorTests: XCTestCase {
         now = now.addingTimeInterval(GeminiReadPolicy.interval)
         await m.tick()
         XCTAssertEqual(b.textReads, 3)
-        XCTAssertEqual(b.existingWorkerOnlyReads, 3)
-        XCTAssertEqual(b.urlReads, 0)
-        XCTAssertEqual(b.asked, 0)
         defaults.set(false, forKey: PanelPreferences.feedEnabledKey)
         now = now.addingTimeInterval(GeminiReadPolicy.interval)
         await m.tick()
@@ -502,7 +386,7 @@ final class GeminiAppUsageMonitorTests: XCTestCase {
         return feed.update(snapshot, targets: [.gemini], partial: true, now: now)
     }
 
-    func testGeminiFeedBlocksCurrentAndOmittedRowsOnAuthPermissionAndOff() async {
+    func testGeminiFeedBlocksCurrentAndOmittedRowsOnAuthAsideUnavailableAndOff() async {
         let b = FakeGeminiBridge()
         var now = noon
         let m = make(b, now: now)
@@ -529,7 +413,7 @@ final class GeminiAppUsageMonitorTests: XCTestCase {
         XCTAssertFalse(m.section.windows.isEmpty)
         await m.setEnabled(false)
         XCTAssertEqual(export(m.section, to: WidgetFeed(), at: now).map(\.reading.availability), ["unavailable", "unavailable"])
-        b.status = .denied
+        b.isRunning = false
         await m.setEnabled(true)
         XCTAssertEqual(export(m.section, to: WidgetFeed(), at: now).map(\.reading.availability), ["unavailable", "unavailable"])
     }
@@ -587,6 +471,37 @@ final class GeminiAppUsageMonitorTests: XCTestCase {
         }
     }
 
+    func testRetryInsideManualGapKeepsHaltedStateAndPublishesNothing() async {
+        let b = FakeGeminiBridge()
+        var now = Calendar.current.startOfDay(for: Date()).addingTimeInterval(36 * 3600)
+        let m = make(b, now: now)
+        m.clock = { now }
+        await m.setEnabled(true)
+        now.addTimeInterval(301)
+        b.text = .failure(.authenticationRequired)
+        await m.tick()
+        XCTAssertTrue(m.state.halted)
+        let reads = b.textReads
+        let haltedAt = m.state.haltedAt
+        let text = m.section.failureText
+        now.addTimeInterval(GeminiReadPolicy.manualMinGap - 1)
+        await m.retry()
+        XCTAssertEqual(b.textReads, reads)
+        XCTAssertTrue(m.state.halted)
+        XCTAssertEqual(m.state.haltedAt, haltedAt)
+        XCTAssertEqual(m.section.failureText, text)
+        b.isRunning = false
+        now.addTimeInterval(GeminiReadPolicy.manualMinGap)
+        await m.retry()
+        XCTAssertEqual(b.textReads, reads, "no Aside: keep the halt")
+        XCTAssertTrue(m.state.halted)
+        b.isRunning = true
+        b.text = .success("Current usage\n40% used\nWeekly limit\n10% used")
+        await m.retry()
+        XCTAssertEqual(b.textReads, reads + 1)
+        XCTAssertFalse(m.state.halted)
+    }
+
     func testGeminiRetryWaitsForSuccessDespiteCooldownRestartAndTimeout() async {
         let b = FakeGeminiBridge()
         var now = Calendar.current.startOfDay(for: Date()).addingTimeInterval(36 * 3600)
@@ -597,8 +512,11 @@ final class GeminiAppUsageMonitorTests: XCTestCase {
         now.addTimeInterval(301)
         b.text = .failure(.authenticationRequired)
         await m.tick()
-        await m.recreateWindow()
-        XCTAssertEqual(b.textReads, 2)
+        // A retry inside the manual gap is ignored (see the gap test); wait it out so it really reads.
+        now.addTimeInterval(GeminiReadPolicy.manualMinGap)
+        b.text = .failure(.timedOut)
+        await m.retry()
+        XCTAssertEqual(b.textReads, 3)
         XCTAssertEqual(m.section.geminiFeedState, .blocked)
         let restarted = make(b, now: now)
         restarted.clock = { now }
@@ -691,10 +609,10 @@ final class GeminiAppUsageMonitorTests: XCTestCase {
 
     func testPageTextCannotSpoofLoadedMarker() {
         let json = #"{"u":"https://gemini.google.com/usage","t":"@@loaded 1\nCurrent usage\n4% used","b":[]}"#
-        guard case let .success(text)? = LiveChromeBridge.usageText(fromJSON: json) else { return XCTFail() }
+        guard case let .success(text)? = GeminiAsideReader.usageText(fromJSON: json) else { return XCTFail() }
         XCTAssertNil(GeminiAppUsageParser.pageLoadedAt(text))
         let json2 = #"{"u":"https://gemini.google.com/usage","t":"x","b":[],"o":1800000000000}"#
-        guard case let .success(t2)? = LiveChromeBridge.usageText(fromJSON: json2) else { return XCTFail() }
+        guard case let .success(t2)? = GeminiAsideReader.usageText(fromJSON: json2) else { return XCTFail() }
         XCTAssertEqual(GeminiAppUsageParser.pageLoadedAt(t2), Date(timeIntervalSince1970: 1_800_000_000))
     }
 
@@ -714,23 +632,8 @@ final class GeminiAppUsageMonitorTests: XCTestCase {
         XCTAssertEqual(b.textReads, 2, "halted: no more reads")
     }
 
-    func testNoUsageTabShowsUnknownWithoutNumbers() async {
-        let b = FakeGeminiBridge(); b.text = nil
-        let m = make(b, now: noon)
-        await m.setEnabled(true)
-        XCTAssertTrue(m.section.windows.isEmpty)
-        XCTAssertTrue(m.section.failureText?.contains("不明") ?? false)
-    }
-
-    func testNonGeminiFrontTabStillReadsUsageTabInBackground() async {
-        let b = FakeGeminiBridge(); b.url = "https://mail.google.com/"
-        let m = make(b, now: noon); defaults.set(true, forKey: GeminiAppUsageMonitor.enabledKey)
-        await m.tick()
-        XCTAssertEqual(b.textReads, 1)
-    }
-
     func testLastReadPersistsAcrossToggleAndRestart() async {
-        let b = FakeGeminiBridge(); b.url = "https://example.com/"; let now = noon
+        let b = FakeGeminiBridge(); let now = noon
         let m = make(b, now: now)
         await m.setEnabled(true)
         XCTAssertEqual(b.textReads, 1)
@@ -850,7 +753,7 @@ final class GeminiAppUsageMonitorTests: XCTestCase {
     }
 
     func testGenericBridgeFailureRecoversAtNormalCadenceWithoutHalt() async {
-        let b = FakeGeminiBridge(); b.text = .failure(.failed); b.chromeFrontmost = false
+        let b = FakeGeminiBridge(); b.text = .failure(.failed)
         var now = noon
         let m = make(b, now: now)
         m.clock = { now }
@@ -868,58 +771,11 @@ final class GeminiAppUsageMonitorTests: XCTestCase {
         XCTAssertFalse(m.section.isStale)
     }
 
-    func testRedirectOutsideGeminiHaltsAndDoesNotFabricateNumbers() async {
-        let b = FakeGeminiBridge(); b.text = .failure(.unexpectedPage)
-        let m = make(b, now: noon)
-        await m.setEnabled(true)
-        XCTAssertTrue(m.state.halted)
-        XCTAssertTrue(m.section.windows.isEmpty)
-        XCTAssertTrue(m.section.failureText?.contains("専用ウィンドウを再作成") == true)
-    }
-
-    func testExplicitRecreateReplacesWorkerAndRecoversAfterRedirectWithoutChangingOtherPreferences() async {
-        let b = FakeGeminiBridge(); b.text = .failure(.unexpectedPage)
-        var now = noon
-        let m = make(b, now: now)
-        m.clock = { now }
-        await m.setEnabled(true)
-        XCTAssertTrue(m.state.halted)
-        b.text = .success("Current usage\n40% used\nWeekly limit\n10% used")
-        now = now.addingTimeInterval(300)
-        await m.recreateWindow()
-        XCTAssertEqual(b.closed, 1)
-        XCTAssertEqual(b.opened, 1)
-        XCTAssertEqual(b.textReads, 2)
-        XCTAssertFalse(m.state.halted)
-        XCTAssertEqual(m.section.windows.map(\.leftPercent), [60, 90])
-    }
-
-    func testNotAllowedShowsDeniedTextAndHaltsUntilItExpires() async {
-        let b = FakeGeminiBridge(); b.text = .failure(.notAllowed)
-        var now = noon
-        let m = GeminiAppUsageMonitor(bridge: b, defaults: defaults)
-        var upm = 0.0; m.uptime = { upm += 1000; return upm }; m.clock = { now }; m.idleSeconds = { 1 }; m.screenAsleep = { false }
-        await m.setEnabled(true)
-        XCTAssertTrue(m.state.halted)
-        XCTAssertTrue(m.section.failureText?.contains("許可されていません") ?? false, m.section.failureText ?? "")
-        XCTAssertTrue(m.section.failureText?.contains("自動で再確認") ?? false, m.section.failureText ?? "")
-        b.text = .success("Current usage\n40% used")
-        now = now.addingTimeInterval(3600); await m.tick()
-        XCTAssertFalse(m.state.halted)
-    }
-
-    func testToggleOffDropsQueuedChromeWork() async {
-        let b = FakeGeminiBridge(); let m = make(b, now: noon)
-        await m.setEnabled(true); await m.setEnabled(false)
-        XCTAssertEqual(b.invalidated, 1)
-        XCTAssertEqual(b.closed, 1, "toggle-off closes only our own hidden window")
-    }
-
     func testHiddenProviderNeverReads() async {
         let b = FakeGeminiBridge(); let m = make(b, now: noon)
         m.isVisible = { false }
         await m.setEnabled(true); await m.tick()
-        XCTAssertEqual(b.textReads + b.urlReads, 0)
+        XCTAssertEqual(b.textReads, 0)
     }
 
     func testClockMovedBackRebasesInsteadOfReading() async {
@@ -1002,44 +858,6 @@ final class GeminiAppUsageMonitorTests: XCTestCase {
         XCTAssertEqual(r.weeklyUsed, 27)
     }
 
-    func testPicksAkisChromeNotHeadlessOrphan() {
-        let headless = ChromeInstance(pid: 2847, regular: false, terminated: false, active: false, launched: Date(timeIntervalSince1970: 10))
-        let real = ChromeInstance(pid: 411, regular: true, terminated: false, active: false, launched: Date(timeIntervalSince1970: 20))
-        XCTAssertEqual(ChromeInstance.pick([headless, real]), 411)
-        XCTAssertNil(ChromeInstance.pick([headless]))
-        let other = ChromeInstance(pid: 9, regular: true, terminated: false, active: true, launched: Date(timeIntervalSince1970: 30))
-        XCTAssertEqual(ChromeInstance.pick([real, other]), 9)
-        let dead = ChromeInstance(pid: 5, regular: true, terminated: true, active: true, launched: nil)
-        XCTAssertEqual(ChromeInstance.pick([dead, real]), 411)
-        let noDate = ChromeInstance(pid: 7, regular: true, terminated: false, active: false, launched: nil)
-        XCTAssertEqual(ChromeInstance.pick([noDate, real]), 411)
-    }
-
-    func testSessionPinsOneChromeForWholeRead() {
-        let a = ChromeIdentity(pid: 411, launched: Date(timeIntervalSince1970: 20), bundleID: "com.google.Chrome", regular: true, terminated: false)
-        let session = ChromeSession()
-        XCTAssertNil(session.target)
-        let seen: [pid_t?] = session.run(pinning: a) { [session.target?.pid, session.target?.pid] }
-        XCTAssertEqual(seen, [411, 411])
-        XCTAssertNil(session.target, "no target outside a read slot")
-        XCTAssertNil(session.run(pinning: nil) { session.target })
-    }
-
-    func testPinnedChromeFailsClosedOnReuseOrChange() {
-        let a = ChromeIdentity(pid: 411, launched: Date(timeIntervalSince1970: 20), bundleID: "com.google.Chrome", regular: true, terminated: false)
-        XCTAssertTrue(a.stillSame(as: a))
-        var reused = a; reused.launched = Date(timeIntervalSince1970: 99)
-        XCTAssertFalse(a.stillSame(as: reused), "same pid, new process")
-        var headless = a; headless.regular = false
-        XCTAssertFalse(a.stillSame(as: headless))
-        var gone = a; gone.terminated = true
-        XCTAssertFalse(a.stillSame(as: gone))
-        var other = a; other.bundleID = "com.example.Other"
-        XCTAssertFalse(a.stillSame(as: other))
-        XCTAssertFalse(a.stillSame(as: nil))
-        var noDate = a; noDate.launched = nil
-        XCTAssertFalse(noDate.stillSame(as: noDate), "no launch date = cannot prove identity")
-    }
 }
 
 @MainActor final class GeminiResetResolutionTests: XCTestCase {
@@ -1081,7 +899,7 @@ final class GeminiAppUsageMonitorTests: XCTestCase {
 
     func testMonitorRefreshesAutomaticallyAfterResetAndRetriesOnceIfStillStale() async {
         let suite = UserDefaults(suiteName: "gemini-reset-auto-\(UUID().uuidString)")!
-        let b = FakeGeminiBridge(); b.chromeFrontmost = false
+        let b = FakeGeminiBridge()
         var now = d(2026, 10, 29, 15, 58)
         var up = 1000.0
         b.text = .success("Usage limits\nCurrent usage\n80% used\n16:00にリセット\nWeekly limit\n10% used\n11月4日の7:39にリセットされます\n@@loaded \(Int(now.timeIntervalSince1970))")
@@ -1115,7 +933,7 @@ final class GeminiAppUsageMonitorTests: XCTestCase {
 
     func testMonitorAdaptsIntervalOnUsageChangeAndSupportsManualRefresh() async {
         let suite = UserDefaults(suiteName: "gemini-active-\(UUID().uuidString)")!
-        let b = FakeGeminiBridge(); b.url = "https://example.com/"
+        let b = FakeGeminiBridge()
         var now = d(2026, 10, 29, 12, 0)
         var up = 1000.0
         let m = GeminiAppUsageMonitor(bridge: b, defaults: suite)
@@ -1157,7 +975,7 @@ final class GeminiAppUsageMonitorTests: XCTestCase {
         suite.set(["at": baseNow.addingTimeInterval(-360).timeIntervalSince1970,
                    "windows": [["title": "Gemini · 5h", "left": 91.0, "reset": "13:00にリセット", "resetAt": future]]],
                   forKey: GeminiAppUsageMonitor.cacheKey)
-        let b = FakeGeminiBridge(); b.chromeFrontmost = false
+        let b = FakeGeminiBridge()
         b.text = .success("Usage limits\nCurrent usage\n11% used\n13:00にリセット\n@@loaded \(Int(baseNow.timeIntervalSince1970))")
         var now = baseNow; var up = 1000.0
         let m = GeminiAppUsageMonitor(bridge: b, defaults: suite)
@@ -1168,63 +986,5 @@ final class GeminiAppUsageMonitorTests: XCTestCase {
         now = baseNow.addingTimeInterval(60); up += 60
         await m.tick()
         XCTAssertEqual(b.textReads, 2)
-    }
-}
-
-
-final class GeminiDedicatedWindowTests: XCTestCase {
-    func testReopensAtMostEveryMinute() {
-        let t = Date(timeIntervalSince1970: 1_800_000_000)
-        XCTAssertTrue(GeminiDedicatedWindow.mayOpen(lastOpen: nil, now: t))
-        XCTAssertFalse(GeminiDedicatedWindow.mayOpen(lastOpen: t, now: t.addingTimeInterval(59)))
-        XCTAssertTrue(GeminiDedicatedWindow.mayOpen(lastOpen: t, now: t.addingTimeInterval(60)))
-    }
-
-    func testPollUntilDecisiveStopsAsSoonAsUsageRenders() {
-        let responses: [Result<String, ChromeReadError>?] = [
-            .success("Usage limits\nLoading…"),
-            .success("Usage limits\nLoading…"),
-            .success("Usage limits\nCurrent usage\n23% used\nWeekly limit\n10% used"),
-            .success("Usage limits\nCurrent usage\n99% used"),
-        ]
-        var index = 0, hides = 0, sleeps = 0
-        let result = LiveChromeBridge.pollUntilDecisive(
-            maxAttempts: 10,
-            isAlive: { true },
-            beforeAttempt: { hides += 1 },
-            sleep: { sleeps += 1 },
-            readOnce: { defer { index += 1 }; return responses[index] }
-        )
-        XCTAssertEqual(index, 3, "stops as soon as usage numbers appear")
-        XCTAssertEqual(hides, 3, "re-hides window before every attempt")
-        XCTAssertEqual(sleeps, 2)
-        if case let .success(text)? = result {
-            XCTAssertTrue(text.contains("23% used"))
-        } else {
-            XCTFail("expected rendered reading")
-        }
-    }
-
-    func testPollUntilDecisiveStopsImmediatelyOnBlockedOrHardErrorOrCancel() {
-        var calls = 0
-        let blocked = LiveChromeBridge.pollUntilDecisive(maxAttempts: 5, sleep: {}, readOnce: {
-            calls += 1; return .success("Verify it's you")
-        })
-        XCTAssertEqual(calls, 1)
-        XCTAssertEqual(blocked, .success("Verify it's you"))
-
-        calls = 0
-        let denied = LiveChromeBridge.pollUntilDecisive(maxAttempts: 5, sleep: {}, readOnce: {
-            calls += 1; return .failure(.notAllowed)
-        })
-        XCTAssertEqual(calls, 1)
-        XCTAssertEqual(denied, .failure(.notAllowed))
-
-        calls = 0
-        let cancelled = LiveChromeBridge.pollUntilDecisive(maxAttempts: 5, isAlive: { false }, sleep: {}, readOnce: {
-            calls += 1; return .success("Current usage\n10% used")
-        })
-        XCTAssertEqual(calls, 0)
-        XCTAssertNil(cancelled)
     }
 }
