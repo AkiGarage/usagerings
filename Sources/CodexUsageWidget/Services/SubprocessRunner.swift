@@ -18,6 +18,11 @@ struct SubprocessRunner: Sendable {
     /// Extra variables merged over the inherited environment (nil = inherit as is; blank value = unset).
     var environment: [String: String]? = nil
 
+    var standardInput: Data?
+
+    /// Checked right before the child is spawned; false means do not spawn and fail like a launch failure.
+    var shouldLaunch: (@Sendable () -> Bool)?
+
     /// Drains block their thread until EOF and the timeout item must fire
     /// while a drain holds another thread, so the queue is concurrent.
     fileprivate static let queue = DispatchQueue(
@@ -62,11 +67,29 @@ struct SubprocessRunner: Sendable {
             for (key, value) in environment where value.isEmpty { merged[key] = nil }  // blank override = unset
             process.environment = merged
         }
-        process.standardInput = FileHandle.nullDevice
+        let input = standardInput.map { _ in Pipe() }
+        if let input {
+            // The child may reject its arguments or time out before reading stdin.
+            guard fcntl(input.fileHandleForWriting.fileDescriptor, F_SETNOSIGPIPE, 1) == 0 else {
+                throw CodexUsageError.commandFailed(-1, "failed to configure stdin")
+            }
+            process.standardInput = input
+        } else {
+            process.standardInput = FileHandle.nullDevice
+        }
         process.standardOutput = stdoutPipe
         process.standardError = stderrPipe
 
         termination.attach(process)
+        // A cancellation that already landed must not spawn a child that is killed at once.
+        // It ends like a run cancelled right after launch: terminated by SIGTERM, no output.
+        if termination.isRequested {
+            return CodexUsageService.CommandResult(terminationStatus: SIGTERM, stdout: Data(), stderr: Data(),
+                                                   timedOut: termination.timedOut)
+        }
+        if let shouldLaunch, !shouldLaunch() {
+            throw CodexUsageError.commandFailed(-1, "failed to launch")
+        }
         do {
             try process.run()
         } catch {
@@ -82,6 +105,14 @@ struct SubprocessRunner: Sendable {
             Self.queue.async {
                 cell.withLock { $0 = pipe.fileHandleForReading.readDataToEndOfFile() }
                 drains.leave()
+            }
+        }
+
+        if let input, let standardInput {
+            drains.enter()
+            Self.queue.async {
+                defer { try? input.fileHandleForWriting.close(); drains.leave() }
+                try? input.fileHandleForWriting.write(contentsOf: standardInput)
             }
         }
 
@@ -126,6 +157,10 @@ private final class TerminationState: @unchecked Sendable {
 
     var timedOut: Bool {
         state.withLock { $0.timedOut }
+    }
+
+    var isRequested: Bool {
+        state.withLock { $0.requested }
     }
 
     func attach(_ process: Process) {

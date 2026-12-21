@@ -6,6 +6,18 @@ struct WidgetFeedRow {
     let observedAt: Date?
     var slot: Int
     var legacyGemini = false
+    var retainedUntil: Date?
+
+    var expiry: Date? { retainedUntil ?? geminiExpiry }
+
+    func afterFailure(_ reason: UsageFailureReason?, at now: Date) -> Self {
+        guard reason?.isTransient == true, let observedAt, observedAt <= now,
+              let reset = reading.resetAt, reset > now, reading.remainingPercent != nil,
+              now.timeIntervalSince(observedAt) < UsageLimit.staleMaxAge else { return unavailable }
+        var row = self
+        row.retainedUntil = min(observedAt.addingTimeInterval(UsageLimit.staleMaxAge), reset)
+        return row
+    }
 
     var geminiExpiry: Date? {
         guard reading.provider == ProviderID.gemini.rawValue, reading.remainingPercent != nil, let observedAt else { return nil }
@@ -17,7 +29,8 @@ struct WidgetFeedRow {
     // A batch refresh must never advance Gemini's independently observed timestamp.
     func validGeminiRow(at now: Date, cached: Bool) -> Self {
         guard let observedAt, observedAt <= now, let expiry = geminiExpiry, expiry > now,
-              !cached || reading.resetAt != nil else { return unavailable }
+              !cached || reading.resetAt != nil,
+              retainedUntil.map({ $0 > now }) ?? true else { return unavailable }
         return self
     }
 
@@ -68,11 +81,11 @@ final class WidgetFeed {
         let folder = preferences.claudeWidgetFeedFolder
         let generation = preferences.feedGeneration
         let token = generation.withLock { $0 }
-        if let expiry = rows.compactMap(\.geminiExpiry).min() {
+        if let expiry = rows.compactMap(\.expiry).min() {
             geminiExpiryTask = Task { [weak self, weak preferences] in
                 try? await Task.sleep(for: .seconds(max(0, expiry.timeIntervalSinceNow)), tolerance: .milliseconds(50))
                 guard !Task.isCancelled, let self, let preferences, generation.withLock({ $0 == token }) else { return }
-                self.expireGeminiRows(at: Date())
+                self.expireRows(at: Date())
                 self.writeCurrentRows(preferences)
             }
         }
@@ -95,9 +108,12 @@ final class WidgetFeed {
         }
     }
 
-    private func expireGeminiRows(at now: Date) {
-        for index in rows.indices where rows[index].reading.provider == ProviderID.gemini.rawValue {
-            rows[index] = rows[index].validGeminiRow(at: now, cached: false)
+    private func expireRows(at now: Date) {
+        for index in rows.indices where (rows[index].expiry ?? .distantFuture) <= now {
+            rows[index] = rows[index].unavailable
+        }
+        for index in poolRows.indices where (poolRows[index].expiry ?? .distantFuture) <= now {
+            poolRows[index] = poolRows[index].unavailable
         }
     }
 
@@ -111,9 +127,6 @@ final class WidgetFeed {
         let previous = rows
         let targetNames = Set(targets.map(\.rawValue))
         rows = partial ? previous.filter { !targetNames.contains($0.reading.provider) } : []
-        if partial && !targets.contains(.gemini) {
-            expireGeminiRows(at: now)
-        }
         for var section in snapshot.sections where targets.contains(section.provider)
             && CloudSenderState.syncedProviders.contains(section.provider) {
             let provider = section.provider
@@ -125,8 +138,8 @@ final class WidgetFeed {
                 !account.feedFailed && section.windows.contains { ($0.accountIndex ?? 0) == account.index }
             }
             let failed = section.isStale || (!hasSuccess && (section.failureText != nil || section.failureReason != nil))
-            if provider != .gemini && failed && section.accounts.isEmpty && !old.isEmpty {
-                rows += old.map(\.unavailable)
+            if provider != .gemini && failed && section.windows.isEmpty && section.accounts.isEmpty && !old.isEmpty {
+                rows += old.map { $0.afterFailure(section.failureReason, at: now) }
                 continue
             }
             var current = [WidgetFeedRow]()
@@ -139,12 +152,18 @@ final class WidgetFeed {
                     }
                 }
             }
+            let newest = section.windows.compactMap(\.observedAt).max()
             let batch = MultiUsageSnapshot(sections: [section], codexSnapshot: nil, updatedAt: snapshot.updatedAt)
             _ = history.makeReadings(batch, now: now, includeCachedGemini: true) { reading, observed, account, limit in
                 var row = WidgetFeedRow(reading: reading, observedAt: observed, slot: slots[account?.index ?? 0] ?? 1)
                 if provider == .gemini {
                     row.legacyGemini = limit.geminiObservation == .legacy
+                    if failed, limit.geminiObservation == .retained, let newest {
+                        row.retainedUntil = min(row.geminiExpiry ?? .distantFuture, newest.addingTimeInterval(UsageLimit.staleMaxAge))
+                    }
                     current.append(row.validGeminiRow(at: now, cached: failed))
+                } else if account?.isStale == true, section.failureReason != .logout {
+                    current.append(row.afterFailure(account?.failureReason ?? section.failureReason, at: now))
                 } else {
                     current.append(failed || account?.feedFailed == true ? row.unavailable : row)
                 }
@@ -169,7 +188,8 @@ final class WidgetFeed {
                     current.append(WidgetFeedRow(reading: reading, observedAt: nil, slot: slot))
                 } else {
                     current += prior.map {
-                        var row = $0.unavailable
+                        let reason = section.failureReason == .logout ? .logout : account.failureReason ?? section.failureReason
+                        var row = $0.afterFailure(reason, at: now)
                         row.slot = slot
                         return row
                     }
@@ -186,22 +206,23 @@ final class WidgetFeed {
         }
         if targets.contains(.antigravity) {
             if let section = snapshot.sections.first(where: { $0.provider == .antigravity }) {
-                poolRows = antigravityRows(section, updatedAt: snapshot.updatedAt)
+                poolRows = antigravityRows(section, updatedAt: snapshot.updatedAt, now: now)
             } else {
                 poolRows = poolRows.map(\.unavailable)
             }
         } else if !partial {
             poolRows = []
         }
+        expireRows(at: now)
         return rows + poolRows
     }
 
     // Keep the two shared pools separate from CloudKit's provider/account/window keys.
-    private func antigravityRows(_ section: ProviderSection, updatedAt: Date) -> [WidgetFeedRow] {
+    private func antigravityRows(_ section: ProviderSection, updatedAt: Date, now: Date) -> [WidgetFeedRow] {
         let failed = section.isStale || section.failureReason != nil ||
             (section.failureText != nil && !section.accounts.contains(where: \.feedFailed))
-        if failed && section.accounts.isEmpty && !poolRows.isEmpty {
-            return poolRows.map(\.unavailable)
+        if failed && section.windows.isEmpty && section.accounts.isEmpty && !poolRows.isEmpty {
+            return poolRows.map { $0.afterFailure(section.failureReason, at: now) }
         }
         var result: [WidgetFeedRow] = []
         for (group, provider) in Self.pools {
@@ -215,8 +236,19 @@ final class WidgetFeed {
                     var pool = section
                     pool.windows = limits.filter { $0.antigravityPeriod == period }
                     let limit = pool.lowestLeftWindow
+                    let window = period == .session ? "session" : "weekly"
+                    if failed || account.feedFailed, let old = poolRows.first(where: {
+                        $0.reading.provider == provider && $0.reading.window == window && $0.reading.accountID == id
+                            && (account.id != nil || $0.slot == index + 1)
+                    }) {
+                        let reason = section.failureReason == .logout ? .logout : account.failureReason ?? section.failureReason
+                        var row = old.afterFailure(reason, at: now)
+                        row.slot = index + 1
+                        result.append(row)
+                        continue
+                    }
                     let available = !failed && !account.feedFailed && limit != nil
-                    let reading = CloudReading(provider: provider, accountID: id, window: period == .session ? "session" : "weekly",
+                    let reading = CloudReading(provider: provider, accountID: id, window: window,
                                                remainingPercent: available ? limit?.leftPercent : nil,
                                                resetAt: available ? limit?.resetAt : nil,
                                                availability: available ? "available" : "unavailable")

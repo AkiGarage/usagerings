@@ -1,5 +1,10 @@
 # Changelog
 
+## Unreleased
+
+- Refresh the dashboard and widget CSV as each provider responds, and keep scheduled updates active while the Mac is awake.
+- Preserve the original observation time in the widget CSV during temporary failures, including Claude login check timeouts. Retained readings expire at reset or after five hours, whichever comes first.
+
 ## 0.0.1 — initial public release
 
 - Introduce UsageRings, the multi-provider macOS floating usage dashboard for Codex, Claude Code, Antigravity, GLM Coding Plan, and Grok.
