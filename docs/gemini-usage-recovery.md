@@ -5,8 +5,10 @@
 ## Quick fix
 
 1. Open the UsageRings menu and choose **Gemini にサインイン…**. A Chrome window opens on the dedicated profile (Google Chrome must be installed).
-2. Sign in with the same Google account that you use for Gemini, then close that window. UsageRings reads once right away.
-3. Check both rows, then check that they update again after about five minutes.
+2. Sign in with the same Google account that you use for Gemini.
+3. **Quit that Chrome completely**: press `⌘Q` in it, or use Dock → Quit. Closing the window with × or `⌘W` may not be enough (see [Sign-in finished but Gemini stays stale](#sign-in-finished-but-gemini-stays-stale)). Your everyday Chrome is a separate process and can stay open.
+4. UsageRings reads once when that Chrome exits. If the rows do not change, choose **Gemini の読み取りを再試行** or wait for the next automatic read.
+5. Check both rows, then check that they update again after about five minutes.
 
 You do this once. After that, readings continue while Aside is disconnected or closed, until Google asks you to sign in again. To restore the preferred path, open Aside and use **Gemini の読み取りを再試行**.
 
@@ -22,11 +24,20 @@ The rest of this page is for diagnosis.
 ## How the fallback works
 
 - Each read tries Aside first. The headless Chrome starts only after Aside fails or is not running.
-- Chrome is not started until you have closed a sign-in window. If that first read finds you signed out, nothing more is started until you sign in again. A sign-in that was once confirmed by real quota and later expires is retried hourly.
+- The headless Chrome is not started until a sign-in Chrome has exited. If that first read finds you signed out, nothing more is started until you sign in again. A sign-in that was once confirmed by real quota and later expires is retried hourly.
 - When only the fallback needs a sign-in, Aside is still tried every cycle and the last values stay. A halt happens only when Aside itself asks for authentication and the fallback cannot read either. A manual retry always tries both.
 - A fallback page from a different Google account than the saved reading is rejected. An account can be compared only when the page shows its account label.
 - The profile is `~/Library/Application Support/UsageRings/GeminiSession` (mode 0700). UsageRings does not copy or decrypt cookies, automate sign-in or disguise headless mode. The sign-in window has no debugging connection; the headless read uses a private pipe, not a network port.
-- Chrome is started for one read and closed afterwards. Cancel, system sleep, quit and the 25-second deadline also close it.
+- Chrome is started for one read with `--headless=new --remote-debugging-pipe` and closed afterwards. Cancel, system sleep, quit and the 25-second deadline also close it.
+- The fallback must stay on the Google Chrome executable with its own profile. Do not replace it with Aside's executable plus `--headless=new`: in a test on 2026-12-22, the shared Aside daemon stopped when that second instance exited, which disconnected every Aside profile until the daemon restarted.
+
+## Sign-in finished but Gemini stays stale
+
+Seen on a real Mac on 2026-12-22. After sign-in, the window was closed but the dedicated Chrome stayed in the Dock. Gemini kept its old value and an Aside disconnection message. Quitting that Chrome with `⌘Q` and choosing **Gemini の読み取りを再試行** restored the reading.
+
+- **Why it blocks:** the sign-in ends only when the Chrome process exits. Until then `isSigningIn` stays true and `session.isAvailable` is false, so the fallback is skipped and the Aside error is the one shown. A retry does not end the sign-in: it reads only through Aside, and does nothing if Aside is not running. Choosing **Gemini にサインイン…** again is ignored.
+- **After restarting UsageRings:** `isSigningIn` is reset, but if that Chrome is still running, its `SingletonLock` on the profile makes each fallback read fail. The remedy is the same: quit that Chrome.
+- **Known gap:** `watchSignIn` is meant to end Chrome by itself within about a second of the last window closing. It did not do so here, and the cause is not confirmed. One candidate is that it lists windows with `.optionAll`, which includes off-screen ones, so a hidden Chrome window would count as still open. Until this is fixed, treat `⌘Q` as a required step.
 
 ## Read the failure log
 
@@ -35,7 +46,8 @@ Every failed Gemini read adds a fixed kind to the fetch failure log (`fetch-fail
 ## Interpret the status
 
 - **Aside が起動していません** means Aside is closed and the fallback is not set up. It skips the CLI while the browser is closed. A stale value is the previous observation.
-- **Aside が切断中** means the Aside profile is not connected to its daemon. Reconnect it in Aside. Never launch Aside's executable from a script: a second instance stops the shared daemon.
+- **Aside が切断中** means the Aside profile is not connected to its daemon. Reconnect it in Aside. Never launch Aside's executable from a script: a second instance stops the shared daemon. If you have just signed in to the fallback, first make sure the dedicated Chrome has quit.
+- **Aside の読み取りに一時失敗** can also mean that the fallback failed while Aside was closed.
 - **予備の Chrome でサインインが必要** or **別のアカウント**: use **Gemini にサインイン…** with the right account.
 - **サインイン** or **本人確認** means Google redirected to authentication, showed a signed-out landing page or requested verification. Sign in manually in the selected Aside profile, then retry. UsageRings never automates sign-in. Authentication halts block widget export immediately and are retried after an hour.
 - A closed or diverted tab, missing CLI, timeout, or CLI error is temporary. Check the profile and executable, then wait for the next cycle or retry. Leave other agents’ tabs and sessions alone.

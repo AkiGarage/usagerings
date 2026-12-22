@@ -192,7 +192,8 @@ final class GeminiHeadlessSession: GeminiFallbackSession, @unchecked Sendable {
         return done
     }
 
-    /// Opens a plain window with no debugging connection; true once the user has closed it.
+    /// Opens a plain window with no debugging connection; true once that Chrome process has exited.
+    /// Until then `isAvailable` is false and no fallback read starts.
     func signIn() async -> Bool {
         let token: Int? = lock.withLock {
             guard signingIn != stops else { return nil }
@@ -221,7 +222,8 @@ final class GeminiHeadlessSession: GeminiFallbackSession, @unchecked Sendable {
         }
     }
 
-    // Closing the last window on macOS can leave Chrome running and the profile locked.
+    // Closing the last window on macOS can leave Chrome running and the profile locked, so this ends it.
+    // Seen on 2026-12-22: Chrome outlived its window anyway; see docs/gemini-usage-recovery.md.
     private func watchSignIn(_ process: Process, token: Int, sawWindow: Bool,
                              completion: CheckedContinuation<Bool, Never>) {
         guard process.isRunning else {
