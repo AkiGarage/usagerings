@@ -369,6 +369,10 @@ final class GeminiAppUsageMonitor {
 
     static let retryRequest = Notification.Name("UsageRings.GeminiRetry")
     static let signInText = "Gemini を読む Aside プロファイルで Gemini にサインインしてください"
+    static let signInRequest = Notification.Name("UsageRings.GeminiSignIn")
+    static let signInMenuPath = "メニュー → Gemini にサインイン…"
+    private var signingIn = false
+    private let failureLog: FetchFailureLog?
     private var sleeping = false
     private let bridge: GeminiUsageReading
     private var readTask: Task<Result<String, GeminiReadError>, Never>?
@@ -390,8 +394,10 @@ final class GeminiAppUsageMonitor {
     private(set) var lastGeminiActivityAt: Date?
     /// Last observed leftPercent per window title, used to detect active usage.
     private var lastObservedPercents: [String: Double] = [:]
-    init(bridge: GeminiUsageReading? = nil, defaults: UserDefaults = .standard) {
-        self.bridge = bridge ?? GeminiAsideReader(defaults: defaults)
+    init(bridge: GeminiUsageReading? = nil, defaults: UserDefaults = .standard, failureLog: FetchFailureLog? = nil) {
+        self.bridge = bridge ?? GeminiFallbackReader(primary: GeminiAsideReader(defaults: defaults),
+                                                     session: GeminiHeadlessSession(), defaults: defaults)
+        self.failureLog = failureLog ?? (bridge == nil ? .live() : nil)
         self.defaults = defaults
         let at = defaults.double(forKey: Self.lastReadKey)
         state.lastRead = at > 0 ? Date(timeIntervalSince1970: at) : nil
@@ -451,12 +457,15 @@ final class GeminiAppUsageMonitor {
     func stop() {
         generation += 1
         readTask?.cancel()
+        bridge.shutdown()
         timer?.cancel(); timer = nil
         if let o = retryObserver { NotificationCenter.default.removeObserver(o); retryObserver = nil }
+        if let o = signInObserver { NotificationCenter.default.removeObserver(o); signInObserver = nil }
         for o in appActivityObservers { NSWorkspace.shared.notificationCenter.removeObserver(o) }
         appActivityObservers = []
     }
     private var retryObserver: NSObjectProtocol?
+    private var signInObserver: NSObjectProtocol?
     private var appActivityObservers: [NSObjectProtocol] = []
 
     private func observeRetry() {
@@ -464,6 +473,39 @@ final class GeminiAppUsageMonitor {
         retryObserver = NotificationCenter.default.addObserver(forName: Self.retryRequest, object: nil, queue: .main) { [weak self] _ in
             Task { @MainActor in await self?.retry() }
         }
+        signInObserver = NotificationCenter.default.addObserver(forName: Self.signInRequest, object: nil, queue: .main) { [weak self] _ in
+            Task { @MainActor in await self?.signIn() }
+        }
+    }
+
+    /// The only path that shows a browser window: the user asked for it from the menu.
+    func signIn() async {
+        guard isEnabled, !sleeping, !signingIn else { return }
+        signingIn = true
+        let gen = generation
+        publish(cachedOrUnknown("サインイン中（専用の Chrome を閉じると読み取ります）"))
+        let closed = await bridge.signIn()
+        signingIn = false
+        guard gen == generation else { return } // stopped, disabled or asleep meanwhile
+        guard closed else {
+            logFailure("signInWindowFailed", .launchFailure)
+            publish(cachedOrUnknown("サインイン用の Chrome を開けませんでした（Google Chrome を確認し、専用の窓を閉じて再試行してください）"))
+            return
+        }
+        while inFlight { try? await Task.sleep(for: .milliseconds(200)) }
+        lastReadUptime = nil
+        state.lastRead = nil
+        setHalted(false)
+        publish(cachedOrUnknown(startText))
+        await tick(manual: true)
+    }
+
+    private var signInHint: String {
+        bridge.needsSignIn ? "。\(Self.signInMenuPath) で予備の読み取りを使えます" : ""
+    }
+
+    private func logFailure(_ kind: String, _ reason: UsageFailureReason) {
+        failureLog?.record(provider: ProviderID.gemini.rawValue, reason: reason, exitCode: nil, message: kind, at: clock())
     }
 
     /// Local-only OS signal: when the user activates or leaves the official macOS Gemini app,
@@ -500,6 +542,7 @@ final class GeminiAppUsageMonitor {
                 self?.sleeping = true
                 self?.generation += 1
                 self?.readTask?.cancel()
+                self?.bridge.shutdown()
             }
         })
         appActivityObservers.append(center.addObserver(forName: NSWorkspace.didWakeNotification, object: nil, queue: .main) { [weak self] _ in
@@ -555,6 +598,7 @@ final class GeminiAppUsageMonitor {
         setHalted(false)
         guard on else {
             readTask?.cancel()
+            bridge.shutdown()
             blockFeed(at: clock())
             publish(cachedOrUnknown("オフ"))
             return
@@ -606,11 +650,13 @@ final class GeminiAppUsageMonitor {
         let up = uptime()
         guard readSpacing(state: state, manual: manual, now: now, uptime: up) != nil else { return }
         guard bridge.isRunning else {
-            if section.failureText?.contains("Aside が起動していません") != true {
-                publish(cachedOrUnknown("Aside が起動していません"))
+            if !signingIn, section.failureText?.contains("Aside が起動していません") != true {
+                logFailure("asideNotRunning", .transport)
+                publish(cachedOrUnknown("Aside が起動していません" + signInHint))
             }
             return
         }
+        if manual { bridge.resetFallbackRest() }
         let wasResetRetry = !manual && GeminiReadPolicy.isResetDue(state, now: now)
         if wasResetRetry { state.resetRetryCount += 1 }
         lastReadUptime = up
@@ -624,25 +670,44 @@ final class GeminiAppUsageMonitor {
         guard current() else { return }
         switch result {
         case .failure(.timedOut):
-            publish(cachedOrUnknown("不明（Aside の応答がありません。次の更新で自動再試行します）"))
+            logFailure("timedOut", .timeout)
+            publish(cachedOrUnknown("不明（Aside の応答がありません。次の更新で自動再試行します\(signInHint)）"))
         case .failure(.authenticationRequired):
+            logFailure("asideSignInRequired", .logout)
             publish(cachedOrUnknown(haltText("一時停止（" + Self.signInText, at: now)))
         case .failure(.failed):
-            publish(cachedOrUnknown("不明（Aside の読み取りに一時失敗。次の更新で自動再試行します）"))
+            logFailure("asideFailed", .other)
+            publish(cachedOrUnknown("不明（Aside の読み取りに一時失敗。次の更新で自動再試行します\(signInHint)）"))
+        case .failure(.profileDisconnected):
+            logFailure("asideDisconnected", .transport)
+            publish(cachedOrUnknown("不明（Aside が切断中です。次の更新で自動再試行します\(signInHint)）"))
+        case .failure(.notRunning):
+            logFailure("asideNotRunning", .transport)
+            publish(cachedOrUnknown("Aside が起動していません" + signInHint))
+        case .failure(.headlessSignInRequired):
+            logFailure("headlessSignInRequired", .logout)
+            publish(cachedOrUnknown("不明（予備の Chrome でサインインが必要です。\(Self.signInMenuPath)）"))
+        case .failure(.accountMismatch):
+            logFailure("accountMismatch", .logout)
+            publish(cachedOrUnknown("不明（予備の Chrome が別のアカウントです。\(Self.signInMenuPath) で同じアカウントにしてください）"))
         case let .success(text):
             switch GeminiAppUsageParser.parse(text) {
             case .blocked:
+                logFailure("blocked", .logout)
                 publish(cachedOrUnknown(haltText("一時停止（Gemini を読む Aside プロファイルで Gemini の本人確認を完了してください", at: now)))
             case .pageError:
+                logFailure("pageError", .providerError)
                 // Google's own "something went wrong" box: a retry usually works, so never halt.
                 publish(cachedOrUnknown("不明（Gemini 側の一時的なエラー表示。自動で再読込します）"))
             case .unknown:
+                logFailure("unreadable", .providerError)
                 Self.saveDiagnostic(GeminiAppUsageParser.redactedSample(text))
                 publish(cachedOrUnknown("不明（使用量の数字を読み取れませんでした）"))
             case let outcome:
                 let loaded = GeminiAppUsageParser.pageLoadedAt(text)
                 // A previously loaded page must not acquire a newer timestamp on every export.
-                let observed = min(loaded ?? now, now)
+                // The fallback loads its page after this tick began, so bound it by the current time.
+                let observed = min(loaded ?? now, clock())
                 if var fresh = GeminiAppUsageParser.section(from: outcome, observedAt: observed) {
                     // A page loaded before the halt cannot prove successful reauthentication.
                     if let since = defaults.object(forKey: Self.blockedSinceKey) as? Date, observed < since {

@@ -2,12 +2,24 @@ import AppKit
 
 enum GeminiReadError: Error {
     case authenticationRequired, failed, timedOut
+    case profileDisconnected, notRunning, headlessSignInRequired, accountMismatch
 }
 
 @MainActor
 protocol GeminiUsageReading {
     var isRunning: Bool { get }
+    var needsSignIn: Bool { get }
     func read() async -> Result<String, GeminiReadError>
+    func resetFallbackRest()
+    func signIn() async -> Bool
+    func shutdown()
+}
+
+extension GeminiUsageReading {
+    var needsSignIn: Bool { false }
+    func resetFallbackRest() {}
+    func signIn() async -> Bool { false }
+    func shutdown() {}
 }
 
 enum GeminiUsageURL {
@@ -72,6 +84,10 @@ struct GeminiAsideReader: GeminiUsageReading {
     // complete, tagged record only, and never log stdout, stderr or a redirect URL.
     nonisolated static func result(_ command: CodexUsageService.CommandResult) -> Result<String, GeminiReadError> {
         if command.timedOut { return .failure(.timedOut) }
+        if command.terminationStatus != 0,
+           String(decoding: command.stderr, as: UTF8.self).contains("is not connected to the daemon") {
+            return .failure(.profileDisconnected)
+        }
         guard command.terminationStatus == 0, let output = String(data: command.stdout, encoding: .utf8) else {
             return .failure(.failed)
         }
@@ -121,6 +137,43 @@ struct GeminiAsideReader: GeminiUsageReading {
         return .success(text)
     }
 
+    /// Runs inside the usage page; the Aside script and the headless reader share it.
+    nonisolated static let pageFunction = #"""
+    () => {
+      const u = location.origin + location.pathname;
+      if (location.origin === "https://accounts.google.com") return {u: location.origin};
+      if (location.origin !== "https://gemini.google.com") return {changed: true};
+      const usage = /^\/(u\/[0-9]+\/)?usage\/?$/.test(location.pathname);
+      if (!usage && !/^\/(u\/[0-9]+\/)?(app\/?)?$/.test(location.pathname)) return {changed: true};
+      if (!document.body || document.readyState !== "complete" ||
+          document.querySelector('[aria-busy=true],progress:not([value])')) return {};
+      const login = Array.from(document.querySelectorAll('a,button,[role=button]')).some(e =>
+        e.getClientRects().length && (/^(sign in|ログイン|サインイン)$/i.test((e.innerText || "").trim()) ||
+          (e.origin === "https://accounts.google.com" && /^\/(ServiceLogin|signin|v3\/signin)(\/|$)/i.test(e.pathname))));
+      if (!usage) return {u, login};
+      let t = document.body.innerText;
+      const labels = Array.from(document.querySelectorAll('[aria-label]'), e => e.getAttribute('aria-label'))
+        .filter(label => /^Google (Account|アカウント)[:：]/.test(label));
+      if (labels.length === 1 && !/^Google (Account|アカウント)[:：]/m.test(t))
+        t += "\n" + labels[0].replace(/\s+/g, " ");
+      const b = [];
+      for (const e of document.querySelectorAll('[role=progressbar],progress[value]')) {
+        const progress = e.tagName === "PROGRESS";
+        const value = parseFloat(e.getAttribute(progress ? "value" : "aria-valuenow"));
+        const min = progress ? 0 : parseFloat(e.getAttribute("aria-valuemin") || "0");
+        const max = parseFloat(progress ? e.getAttribute("max") || "1" : e.getAttribute("aria-valuemax") || "100");
+        if (!(min <= value && value <= max && max > min)) continue;
+        let c = e.getAttribute("aria-label") || "", p = e.parentElement;
+        for (let i = 0; i < 4 && p; i++, p = p.parentElement) {
+          const label = (p.innerText || "").trim();
+          if (label) { c += " " + label; break; }
+        }
+        b.push({c: c.replace(/\s+/g, " ").slice(0, 60), v: Math.round((value-min)/(max-min)*1000)/10});
+      }
+      return {u, t, b, o: performance.timeOrigin, login, usage: true};
+    }
+    """#
+
     nonisolated static let script = #"""
     await (async () => {
       const deadline = Date.now() + 20000;
@@ -134,39 +187,7 @@ struct GeminiAsideReader: GeminiUsageReading {
       try {
         let loginSince;
         while (Date.now() < deadline) {
-          const result = await Promise.race([timeout, tab.evaluate(() => {
-            const u = location.origin + location.pathname;
-            if (location.origin === "https://accounts.google.com") return {u: location.origin};
-            if (location.origin !== "https://gemini.google.com") return {changed: true};
-            const usage = /^\/(u\/[0-9]+\/)?usage\/?$/.test(location.pathname);
-            if (!usage && !/^\/(u\/[0-9]+\/)?(app\/?)?$/.test(location.pathname)) return {changed: true};
-            if (!document.body || document.readyState !== "complete" ||
-                document.querySelector('[aria-busy=true],progress:not([value])')) return {};
-            const login = Array.from(document.querySelectorAll('a,button,[role=button]')).some(e =>
-              e.getClientRects().length && (/^(sign in|ログイン|サインイン)$/i.test((e.innerText || "").trim()) ||
-                (e.origin === "https://accounts.google.com" && /^\/(ServiceLogin|signin|v3\/signin)(\/|$)/i.test(e.pathname))));
-            if (!usage) return {u, login};
-            let t = document.body.innerText;
-            const labels = Array.from(document.querySelectorAll('[aria-label]'), e => e.getAttribute('aria-label'))
-              .filter(label => /^Google (Account|アカウント)[:：]/.test(label));
-            if (labels.length === 1 && !/^Google (Account|アカウント)[:：]/m.test(t))
-              t += "\n" + labels[0].replace(/\s+/g, " ");
-            const b = [];
-            for (const e of document.querySelectorAll('[role=progressbar],progress[value]')) {
-              const progress = e.tagName === "PROGRESS";
-              const value = parseFloat(e.getAttribute(progress ? "value" : "aria-valuenow"));
-              const min = progress ? 0 : parseFloat(e.getAttribute("aria-valuemin") || "0");
-              const max = parseFloat(progress ? e.getAttribute("max") || "1" : e.getAttribute("aria-valuemax") || "100");
-              if (!(min <= value && value <= max && max > min)) continue;
-              let c = e.getAttribute("aria-label") || "", p = e.parentElement;
-              for (let i = 0; i < 4 && p; i++, p = p.parentElement) {
-                const label = (p.innerText || "").trim();
-                if (label) { c += " " + label; break; }
-              }
-              b.push({c: c.replace(/\s+/g, " ").slice(0, 60), v: Math.round((value-min)/(max-min)*1000)/10});
-            }
-            return {u, t, b, o: performance.timeOrigin, login, usage: true};
-          })]);
+          const result = await Promise.race([timeout, tab.evaluate(\#(pageFunction))]);
           if (!result || result.changed) return;
           loginSince = result.login ? (loginSince ?? Date.now()) : undefined;
           const quota = (result.t?.match(/[%％]/g) || []).length >= 2 || result.b?.length >= 2;

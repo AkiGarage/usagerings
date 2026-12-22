@@ -44,9 +44,9 @@ Claudeの補助ログは使用量アカウントのIDを返しません。その
 
 ## Gemini アプリの残量
 
-Aside の対象プロファイルで [Gemini](https://gemini.google.com/usage) にサインインし、Aside を起動したまま UsageRings の「Gemini の使用量を読む」をオンにします。「Gemini · 5h」と「Gemini · Weekly」は Antigravity の共有枠とは別の残量です。この機能には Aside CLI が必要です。組み込みの既定プロファイルはありません。[復旧手順](docs/gemini-usage-recovery.md)に従い、`geminiAsideProfileID` に Gemini にサインイン済みの Aside プロファイル ID を設定してください。設定するまで Gemini は読み取られません。
+Aside の対象プロファイルで [Gemini](https://gemini.google.com/usage) にサインインし、Aside を起動したまま UsageRings の「Gemini の使用量を読む」をオンにします。「Gemini · 5h」と「Gemini · Weekly」は Antigravity の共有枠とは別の残量です。この機能はまず Aside CLI で読み、使えない時は UsageRings 専用の Google Chrome プロファイルを予備に使います。Aside の組み込みの既定プロファイルはありません。[復旧手順](docs/gemini-usage-recovery.md)に従い、`geminiAsideProfileID` に Gemini にサインイン済みの Aside プロファイル ID を設定してください。未設定の場合は、予備の Chrome だけが Gemini を読めます。
 
-Mac が起きている間、UsageRings は Aside に一時的なバックグラウンドタブを一つ開き、読み取り後に閉じます。通常は 5 分ごと、Gemini アプリの操作や残量の変化を検知した後は 1 分ごとに更新します。Aside が終了している間は読み取りを待ちます。サインイン後や一時的な失敗時には「Gemini の読み取りを再試行」を使えます。
+Mac が起きている間、UsageRings は Aside に一時的なバックグラウンドタブを一つ開き、読み取り後に閉じます。通常は 5 分ごと、Gemini アプリの操作や残量の変化を検知した後は 1 分ごとに更新します。Aside が終了・切断している間は、画面を出さない Google Chrome が代わりに読みます。使うには、メニューの「Gemini にサインイン…」を押して自分でサインインし、そのウィンドウを閉じてください。普段の Chrome プロファイルは使いません。サインイン後や一時的な失敗時には「Gemini の読み取りを再試行」を使えます。
 
 ## リリース版のインストール
 
