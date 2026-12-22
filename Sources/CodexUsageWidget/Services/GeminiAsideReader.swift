@@ -13,6 +13,7 @@ protocol GeminiUsageReading {
     func resetFallbackRest()
     func signIn() async -> Bool
     func shutdown()
+    func shutdownForTermination()
 }
 
 extension GeminiUsageReading {
@@ -20,6 +21,7 @@ extension GeminiUsageReading {
     func resetFallbackRest() {}
     func signIn() async -> Bool { false }
     func shutdown() {}
+    func shutdownForTermination() { shutdown() }
 }
 
 enum GeminiUsageURL {

@@ -125,6 +125,17 @@ final class SubprocessTreeKillTests: XCTestCase {
         try await assertTimeoutKills("/usr/bin/perl -e 'setpgrp(0,0); exec \"/bin/sleep\", 20' & echo $! > $PIDS; wait")
     }
 
+    // The child dies of SIGTERM at once, so only the delayed, member-by-member SIGKILL can reach these.
+    func testHelperIgnoringSIGTERMIsKilledAfterTheChildHasGone() async throws {
+        try await assertTimeoutKills(
+            "/bin/sh -c 'trap \"\" TERM; echo $$ > $PIDS; exec /bin/sleep 20' >/dev/null 2>&1 & wait")
+    }
+
+    func testEscapedHelperIgnoringSIGTERMIsKilledAfterTheChildHasGone() async throws {
+        try await assertTimeoutKills("/usr/bin/perl -e 'setpgrp(0,0); $SIG{TERM}=\"IGNORE\"; exec \"/bin/sleep\", 20' "
+            + ">/dev/null 2>&1 & echo $! > $PIDS; wait")
+    }
+
     func testHelperThatOutlivesTheChildAndHoldsItsPipesIsKilledAndTheResultKept() async throws {
         let start = Date()
         let result = try await shell("echo done; /bin/sleep 20 & echo $! > $PIDS", timeout: 10)

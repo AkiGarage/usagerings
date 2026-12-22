@@ -122,8 +122,12 @@ final class MultiUsageStore: ObservableObject {
     private var resetAttempts: [ResetKey: ResetRefreshPlanner.Attempts] = [:]
     private var lastSkipped: Set<ProviderID> = []
     private var flights: [ProviderID: Flight] = [:]
-    /// Forced requests for a provider whose fetch had already begun.
-    private var queued: Set<ProviderID> = []
+    /// Why a fetch is wanted, weakest first. Only a recovery and a manual request reach past isolation.
+    private enum Demand: Comparable { case periodic, recovery, forced }
+    /// Recovery and forced requests for a provider whose fetch had already begun.
+    private var queued: [ProviderID: Demand] = [:]
+    /// Fetches still running, by round, so that stop() can end their subprocesses.
+    private var fetches: [UInt: Task<Void, Never>] = [:]
     private var round: UInt = 0
     private var breaker = ProviderCircuitBreaker()
     private var cloudSections: [ProviderID: ProviderSection] = [:]
@@ -134,6 +138,10 @@ final class MultiUsageStore: ObservableObject {
     /// Judges the age of retained values; observation times always come from the fetch.
     var clock: () -> Date = { Date() }
     var recoveryDelay: TimeInterval = 0.75
+    /// The least time between two recovery refreshes, however often the network flaps.
+    var recoveryInterval: TimeInterval = 30
+    var recoveryClock: () -> Date = { Date() }
+    private var lastRecovery: Date?
     private var stopGeneration: UInt = 0
     private var resetSchedulingEnabled = false
     private var wakeObservers: [NSObjectProtocol] = []
@@ -211,16 +219,22 @@ final class MultiUsageStore: ObservableObject {
     }
 
     /// Wake and network signals arrive in bursts: one refresh follows the last of them.
+    /// A signal inside the interval after a recovery refresh waits for its end; none is dropped.
     func scheduleRecoveryRefresh() {
         guard refreshTask != nil else { return }
         recoveryTask?.cancel()
-        let delay = recoveryDelay
+        var delay = recoveryDelay
+        if let lastRecovery {
+            let remaining = recoveryInterval - recoveryClock().timeIntervalSince(lastRecovery)
+            delay = max(delay, min(remaining, recoveryInterval))
+        }
         recoveryTask = Task { @MainActor [weak self] in
             try? await Task.sleep(for: .seconds(delay))
             guard !Task.isCancelled, let self else { return }
             self.recoveryTask = nil
+            self.lastRecovery = self.recoveryClock()
             self.geminiMonitor?.handleWakeOrResume()
-            self.refresh()
+            self.launch(Set(ProviderID.allCases), .recovery)
         }
     }
 
@@ -339,12 +353,15 @@ final class MultiUsageStore: ObservableObject {
             self.refreshActivity = nil
         }
         stopGeneration &+= 1
-        queued = []
+        queued = [:]
         cloudSections = [:]
         networkMonitor?.stop()
         recoveryTask?.cancel()
         recoveryTask = nil
-        // Keep each in-flight slot occupied until its CLI fetch actually finishes.
+        // Cancelling ends the subprocesses. Each in-flight slot stays occupied until its fetch
+        // actually returns, and the new generation keeps that result out of everything.
+        for fetch in fetches.values { fetch.cancel() }
+        lastRecovery = nil
         geminiMonitor?.stop()
         widgetFeed.cancelGeminiExpiry()
         if case let .live(service, _) = dataSource { service.claudeUsage?.setOnChange(nil) }
@@ -384,7 +401,7 @@ final class MultiUsageStore: ObservableObject {
             let due = ResetRefreshPlanner.due(attempts: self.idleResetAttempts, now: now)
             guard !due.isEmpty else { self.scheduleResetRefresh(); return }
             self.resetAttempts = ResetRefreshPlanner.recordFire(due, attempts: self.resetAttempts, now: now)
-            self.launch(Set(due.map(\.provider)), force: true)
+            self.launch(Set(due.map(\.provider)), .forced)
             self.scheduleResetRefresh()
         }
     }
@@ -398,17 +415,17 @@ final class MultiUsageStore: ObservableObject {
     /// (the reset planner launches its own targets and does not use it).
     func refresh(only targets: Set<ProviderID>? = nil) {
         if targets != nil, !flights.isEmpty { return }
-        launch(targets ?? Set(ProviderID.allCases), force: true)
+        launch(targets ?? Set(ProviderID.allCases), .forced)
     }
 
     /// The periodic refresh: providers that are isolated after repeated failures wait their turn.
     func refreshDue() {
-        launch(Set(ProviderID.allCases), force: false)
+        launch(Set(ProviderID.allCases), .periodic)
     }
 
     /// Starts every requested provider that is not already being fetched, so a slow one never
     /// holds back the others, and no provider is ever fetched twice at once.
-    private func launch(_ requested: Set<ProviderID>, force: Bool) {
+    private func launch(_ requested: Set<ProviderID>, _ demand: Demand) {
         switch dataSource {
         case let .demo(demoSnapshot):
             snapshot = demoSnapshot
@@ -431,12 +448,13 @@ final class MultiUsageStore: ObservableObject {
                     // A fetch that has not begun yet, for this same request, already answers it.
                     let answers = !flight.started && flight.generation == stopGeneration
                         && (provider != .claude || flight.claudeAccounts == claudeAccounts)
-                    if force && !answers { queued.insert(provider) }
+                    if demand != .periodic && !answers { queued[provider] = max(demand, queued[provider] ?? demand) }
                     continue
                 }
                 // The Claude CLI reading is a local cache with its own retry schedule.
                 let cached = provider == .claude && service.claudeUsage != nil
-                guard force || cached || breaker.allows(provider, at: startedAt) else { continue }
+                guard demand == .forced || cached
+                    || breaker.allows(provider, at: startedAt, recovering: demand == .recovery) else { continue }
                 flights[provider] = Flight(round: round, generation: stopGeneration,
                                            claudeAccounts: claudeAccounts, startedAt: startedAt)
                 starting.insert(provider)
@@ -455,11 +473,13 @@ final class MultiUsageStore: ObservableObject {
             }
             isRefreshing = true
             let launched = starting
-            Task {
+            let fetchRound = round
+            fetches[fetchRound] = Task {
                 for provider in launched { self.flights[provider]?.started = true }
                 _ = await service.fetchAll(disabled: skip, claudeAccounts: claudeAccounts, only: launched) { part, provider in
                     self.finish(part, provider: provider)
                 }
+                self.fetches[fetchRound] = nil
             }
         }
     }
@@ -491,7 +511,7 @@ final class MultiUsageStore: ObservableObject {
                   claudeAccounts: flight.claudeAccounts)
         }
         // Only a request made after stop() is still queued, so it may restart the store.
-        if queued.remove(provider) != nil { launch([provider], force: true) }
+        if let demand = queued.removeValue(forKey: provider) { launch([provider], demand) }
         isRefreshing = !flights.isEmpty
     }
 
@@ -502,7 +522,7 @@ final class MultiUsageStore: ObservableObject {
             || (empty && !section.accounts.isEmpty && section.accounts.allSatisfy { $0.failureReason == .logout }) {
             return .logout
         }
-        if section.failureReason != nil { return .failure }
+        if section.failureReason != nil { return section.needsSetup ? .unconfigured : .failure }
         if empty, section.failureText != nil || section.accounts.contains(where: { $0.failureText != nil }) { return .failure }
         return .success
     }

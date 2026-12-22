@@ -106,6 +106,8 @@ struct ProviderSection: Equatable, Sendable, Identifiable {
     var accountInventoryComplete: Bool? = nil
     var isStale = false
     var failureReason: UsageFailureReason? = nil
+    /// The provider has no credentials or nothing to run: retrying changes nothing until the user acts.
+    var needsSetup = false
     var allowsAccountWindowFallback = true
     var geminiFeedState: GeminiFeedState = .allowed
 

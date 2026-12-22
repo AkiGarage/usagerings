@@ -14,7 +14,7 @@ struct MultiUsageService: Sendable {
     private let jitter: @Sendable () -> Double
     private let fetchFailureLog: FetchFailureLog?
 
-    typealias ZaiDirect = @Sendable () async -> ProviderSection?
+    typealias ZaiDirect = @Sendable () async -> DirectUsageResult
     typealias Sleep = @Sendable (TimeInterval) async throws -> Void
 
     static let codexBarTimeout: TimeInterval = 30
@@ -50,7 +50,7 @@ struct MultiUsageService: Sendable {
 
     private static let liveZaiDirect: ZaiDirect = {
         let client = DirectUsageClient.live()
-        return { await client.zai() }
+        return { await client.zaiResult() }
     }()
 
     private static let claudeCLICache = OSAllocatedUnfairLock<[String: ClaudeCLIUsage]>(initialState: [:])
@@ -238,11 +238,21 @@ struct MultiUsageService: Sendable {
         timeZone: TimeZone,
         calendar: Calendar
     ) async -> ProviderResult {
-        if provider == .zai, let section = await zaiDirect?() {
-            return ProviderResult(provider: provider, section: section, codexSnapshot: nil)
+        if provider == .zai {
+            switch await zaiDirect?() {
+            case .success(let section)?:
+                return ProviderResult(provider: provider, section: section, codexSnapshot: nil)
+            case .rateLimited(let until)?:
+                return ProviderResult(provider: provider, section: zaiRateLimitedSection(until: until, now: now),
+                                      codexSnapshot: nil)
+            case .unavailable?, nil:
+                break
+            }
         }
+        var needsSetup = false
         do {
             let result = try await run(provider, now: now, timeZone: timeZone, calendar: calendar)
+            try Task.checkCancellation()
             if result.timedOut {
                 throw ProviderFailure.timedOut
             }
@@ -267,6 +277,7 @@ struct MultiUsageService: Sendable {
                 if Self.isLogout(stdout: result.stdout, stderr: result.stderr) {
                     throw ProviderFailure.logout(error)
                 }
+                needsSetup = Self.isPermanentFailure(stdout: result.stdout, stderr: result.stderr)
                 throw error
             }
             switch provider {
@@ -295,19 +306,26 @@ struct MultiUsageService: Sendable {
                 throw MultiProviderParser.ParseError.noWindows
             }
         } catch {
-            Self.recordFailure(fetchFailureLog, provider: provider.rawValue, error: error)
-            return ProviderResult(
+            if !Task.isCancelled {
+                Self.recordFailure(fetchFailureLog, provider: provider.rawValue, error: error)
+            }
+            var section = ProviderSection(
                 provider: provider,
-                section: ProviderSection(
-                    provider: provider,
-                    windows: [],
-                    stats: [],
-                    failureText: Self.failureText(for: error),
-                    failureReason: Self.failureReason(for: error)
-                ),
-                codexSnapshot: nil
+                windows: [],
+                stats: [],
+                failureText: Self.failureText(for: error),
+                failureReason: Self.failureReason(for: error)
             )
+            section.needsSetup = needsSetup
+            return ProviderResult(provider: provider, section: section, codexSnapshot: nil)
         }
+    }
+
+    private func zaiRateLimitedSection(until: Date, now: Date) -> ProviderSection {
+        let time = UsageDurationFormat.timestamp(until, now: now, calendar: RingResetFormat.tokyoCalendar)
+        let text = "z.ai の使用量取得が一時制限中（\(time) JST 以降に再取得）"
+        fetchFailureLog?.record(provider: ProviderID.zai.rawValue, reason: .providerError, exitCode: nil, message: text)
+        return ProviderSection(provider: .zai, windows: [], stats: [], failureText: text, failureReason: .providerError)
     }
 
     static func isLogout(stdout: Data, stderr: Data) -> Bool {

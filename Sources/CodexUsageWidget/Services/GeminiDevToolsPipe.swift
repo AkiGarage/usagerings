@@ -70,16 +70,24 @@ final class GeminiDevToolsPipe {
         stopped = true
         try? input.fileHandleForWriting.close()
         try? output.fileHandleForReading.close()
-        for _ in 0..<40 {
-            let result = waitpid(pid, nil, WNOHANG)
-            if result == pid || (result < 0 && errno == ECHILD) { return }
-            usleep(25_000)
-        }
+        // Closed pipes let Chrome exit by itself; then SIGTERM, then SIGKILL. About 2 s at most.
         // An unreaped direct child cannot have its PID reused.
-        if waitpid(pid, nil, WNOHANG) == 0 {
-            kill(pid, SIGKILL)
-            while waitpid(pid, nil, 0) < 0 && errno == EINTR {}
-        }
+        if reaped(within: 1) { return }
+        kill(pid, SIGTERM)
+        if reaped(within: 0.5) { return }
+        kill(pid, SIGKILL)
+        while waitpid(pid, nil, 0) < 0 && errno == EINTR {}
+    }
+
+    /// Timed by the clock: on a utility queue each sleep can run several times longer than asked.
+    private func reaped(within seconds: TimeInterval) -> Bool {
+        let deadline = ProcessInfo.processInfo.systemUptime + seconds
+        repeat {
+            let result = waitpid(pid, nil, WNOHANG)
+            if result == pid || (result < 0 && errno == ECHILD) { return true }
+            usleep(25_000)
+        } while ProcessInfo.processInfo.systemUptime < deadline
+        return false
     }
 
     private func wait(_ fd: Int32, _ events: Int32, until deadline: TimeInterval, alive: () -> Bool) throws {

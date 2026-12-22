@@ -109,8 +109,8 @@ final class ClaudeCLIUsage: Sendable {
         var executable: String? = nil
     }
     typealias LoginProbe = @Sendable (_ configDir: String?) async -> LoginCheck
-    /// Direct usage API reading; nil falls back to CodexBar. Never decides logout.
-    typealias Direct = @Sendable (_ configDir: String?) async -> ProviderSection?
+    /// Direct usage API reading; unavailable falls back to CodexBar, rate limited does not. Never decides logout.
+    typealias Direct = @Sendable (_ configDir: String?) async -> DirectUsageResult
     /// Reset grants cached by Claude Desktop for the organization of this config dir, or nil.
     typealias DesktopResets = @Sendable (_ configDir: String?, _ now: Date) -> ClaudeDesktopResetCache.Reading?
     /// Current organization UUID recorded in this config dir's local state file, independent of Desktop cache.
@@ -238,7 +238,7 @@ final class ClaudeCLIUsage: Sendable {
                 .run(arguments)
         }, failureLog: .live(), grantsClient: .live(), desktopResets: liveDesktopResets,
            organizationProbe: liveOrganization, loginProbe: liveLoginCheck, activityProbe: liveRecentActivity,
-           direct: { await client.claude(configDir: $0) })
+           direct: { await client.claudeResult(configDir: $0) })
     }
 
     /// Bounded local-only check: newest `.jsonl` modification timestamp in this profile's
@@ -504,12 +504,16 @@ final class ClaudeCLIUsage: Sendable {
             // Default login: blank value strips any inherited CLAUDE_CONFIG_DIR (see SubprocessRunner).
             var env = ["CLAUDE_CONFIG_DIR": account.configDir ?? ""]
             let verified = state.withLock { $0.entries[Self.key(account)]?.verifiedLogin }
-            let directSection = await direct?(account.configDir)
+            let directResult = await direct?(account.configDir)
+            let directSection = directResult?.section
             let isDirect = directSection != nil
+            var pausedUntil: Date?
+            if case .rateLimited(let until)? = directResult { pausedUntil = until }
             let check: LoginCheck
-            let reuse = isDirect
+            // A paused read starts no process, so it neither needs nor renews a login check.
+            let reuse = isDirect || pausedUntil != nil
                 || (reuseLogin && verified.map { (0..<180).contains(started.timeIntervalSince($0.at)) } == true)
-            if isDirect {
+            if isDirect || pausedUntil != nil {
                 check = LoginCheck(status: .loggedIn)
             } else if reuse, let verified {
                 check = verified.check
@@ -522,6 +526,9 @@ final class ClaudeCLIUsage: Sendable {
             do {
                 if let directSection {
                     parsed = directSection
+                } else if let pausedUntil {
+                    // Temporary and not the CLI's rate limit: the account stays due, so the fallback can run.
+                    failure = (.providerError, nil, Self.rateLimitedText(until: pausedUntil, now: started), false)
                 } else if login == .loggedOut {
                     failure = (.logout, nil, Self.loginRequired, false)
                 } else if login == .unverified || login == .unavailable {
@@ -610,8 +617,7 @@ final class ClaudeCLIUsage: Sendable {
                         let backoff = min(Self.rateLimitMaxBackoff, Self.rateLimitBaseBackoff * Double(entry.rateLimitStreak))
                         let until = started.addingTimeInterval(backoff)
                         entry.rateLimitedUntil = until
-                        let timeText = UsageDurationFormat.timestamp(until, now: started, calendar: RingResetFormat.tokyoCalendar)
-                        entry.failureMessage = "Claude の使用量取得が一時制限中（\(timeText) JST 以降に再取得）"
+                        entry.failureMessage = Self.rateLimitedText(until: until, now: started)
                     } else {
                         entry.failureMessage = failureValue.message
                     }
@@ -736,6 +742,11 @@ final class ClaudeCLIUsage: Sendable {
             s.refreshing = false
             s.task = nil
         }
+    }
+
+    private static func rateLimitedText(until: Date, now: Date) -> String {
+        let time = UsageDurationFormat.timestamp(until, now: now, calendar: RingResetFormat.tokyoCalendar)
+        return "Claude の使用量取得が一時制限中（\(time) JST 以降に再取得）"
     }
 
     private static func sourceName(direct: Bool, cached: Bool) -> String {

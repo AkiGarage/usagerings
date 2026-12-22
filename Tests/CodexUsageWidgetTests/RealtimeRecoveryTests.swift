@@ -164,6 +164,79 @@ final class RealtimeRecoveryTests: XCTestCase {
         XCTAssertEqual(runner.calls("zai"), 2)
     }
 
+    func testFlappingNetworkGivesOneImmediateAndOneTrailingRefresh() async throws {
+        let runner = ScriptedRunner()
+        let network = FakeNetworkMonitor()
+        let store = makeStore(runner, network: network)
+        store.recoveryDelay = 0.02
+        store.recoveryInterval = 1
+        defer { store.stop() }
+
+        store.start()
+        try await waitUntil("launch fetch") { !store.isRefreshing }
+        network.recover()
+        try await waitUntil("first recovery is not delayed") { runner.calls("zai") == 2 && !store.isRefreshing }
+        for _ in 0..<6 {
+            network.recover()
+            try await Task.sleep(for: .milliseconds(50))
+        }
+        XCTAssertEqual(runner.calls("zai"), 2, "signals inside the interval wait for its end")
+        try await waitUntil("one trailing recovery") { runner.calls("zai") == 3 && !store.isRefreshing }
+        try await Task.sleep(for: .milliseconds(1200))
+        XCTAssertEqual(runner.calls("zai"), 3)
+    }
+
+    func testDeferredRecoveryFollowsTheInjectedClock() async throws {
+        let runner = ScriptedRunner()
+        let store = makeStore(runner, network: FakeNetworkMonitor())
+        var now = Date()
+        store.recoveryClock = { now }
+        store.recoveryDelay = 0.02
+        defer { store.stop() }
+
+        store.start()
+        try await waitUntil("launch fetch") { !store.isRefreshing }
+        store.scheduleRecoveryRefresh()
+        try await waitUntil("first recovery") { runner.calls("zai") == 2 && !store.isRefreshing }
+        now = now.addingTimeInterval(5)
+        store.scheduleRecoveryRefresh()
+        try await Task.sleep(for: .milliseconds(150))
+        XCTAssertEqual(runner.calls("zai"), 2, "25 s of the default 30 s interval remain")
+        now = now.addingTimeInterval(26)
+        store.scheduleRecoveryRefresh()
+        try await waitUntil("interval over") { runner.calls("zai") == 3 }
+    }
+
+    func testRecoveryRetriesTransientIsolationButKeepsLogoutAndMissingSetup() async throws {
+        let runner = ScriptedRunner()
+        runner.fail("zai")
+        runner.fail("kimi", saying: "not logged in")
+        runner.fail("deepseek", saying: "missing api key")
+        let store = makeStore(runner, network: FakeNetworkMonitor())
+        let now = Date()
+        store.breakerClock = { now }
+        store.recoveryDelay = 0.02
+        defer { store.stop() }
+        let providers = ["zai", "kimi", "deepseek"]
+        func made(_ action: () -> Void) async throws -> [Bool] {
+            let before = providers.map { runner.calls($0) }
+            action()
+            try await Task.sleep(for: .milliseconds(150))
+            try await waitUntil("cycle settles") { !store.isRefreshing }
+            return zip(providers, before).map { runner.calls($0) > $1 }
+        }
+
+        _ = try await made { store.start() }
+        _ = try await made { store.refreshDue() }
+        _ = try await made { store.refreshDue() }
+        let isolated = try await made { store.refreshDue() }
+        XCTAssertEqual(isolated, [false, false, false])
+        let recovered = try await made { store.scheduleRecoveryRefresh() }
+        XCTAssertEqual(recovered, [true, false, false])
+        let manual = try await made { store.refresh() }
+        XCTAssertEqual(manual, [true, true, true])
+    }
+
     private func left(_ store: MultiUsageStore, _ provider: ProviderID) -> Double? {
         store.snapshot.sections.first { $0.provider == provider }?.windows.first?.leftPercent
     }
@@ -202,6 +275,7 @@ private final class ScriptedRunner: @unchecked Sendable {
     private let reset: Date
     private var held: Set<String> = []
     private var failing: Set<String> = []
+    private var messages: [String: String] = [:]
     private var counts: [String: Int] = [:]
     private var active: [String: Int] = [:]
     private var peak: [String: Int] = [:]
@@ -218,6 +292,8 @@ private final class ScriptedRunner: @unchecked Sendable {
 
     func hold(_ provider: String) { locked { _ = held.insert(provider) } }
     func fail(_ provider: String) { locked { _ = failing.insert(provider) } }
+    /// Fails with CLI output instead of a timeout.
+    func fail(_ provider: String, saying message: String) { locked { messages[provider] = message } }
     func release() { locked { held = []; condition.broadcast() } }
     func calls(_ provider: String) -> Int { locked { counts[provider] ?? 0 } }
     func maximumActive(_ provider: String) -> Int { locked { peak[provider] ?? 0 } }
@@ -233,6 +309,9 @@ private final class ScriptedRunner: @unchecked Sendable {
             while held.contains(provider) { if !condition.wait(until: deadline) { break } }
             active[provider, default: 0] -= 1
             return (call, failing.contains(provider))
+        }
+        if let message = locked({ messages[provider] }) {
+            return .init(terminationStatus: 1, stdout: Data(), stderr: Data(message.utf8))
         }
         if failed {
             return .init(terminationStatus: 1, stdout: Data(), stderr: Data(), timedOut: true)

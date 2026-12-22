@@ -5,7 +5,14 @@ protocol GeminiFallbackSession: AnyObject, Sendable {
     var needsSignIn: Bool { get }
     func read() async -> Result<String, GeminiReadError>
     func signIn() async -> Bool
+    /// Asks a read or sign-in to end; returns at once, safe on the main actor.
     func stop()
+    /// `stop()` and a bounded wait, for app termination only.
+    func stopAndWait()
+}
+
+extension GeminiFallbackSession {
+    func stopAndWait() { stop() }
 }
 
 /// Aside first, then the headless profile. Aside is tried on every read; only the fallback rests.
@@ -77,4 +84,5 @@ final class GeminiFallbackReader: GeminiUsageReading {
     }
 
     func shutdown() { session.stop() }
+    func shutdownForTermination() { session.stopAndWait() }
 }

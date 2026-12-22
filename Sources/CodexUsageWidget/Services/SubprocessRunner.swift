@@ -9,9 +9,10 @@ import os
 /// buffer blocks on write and would never exit for us to wait on.
 ///
 /// Foundation starts each child as the leader of its own process group, so a
-/// timeout or cancellation signals the group and reaches the helpers the child
-/// started. Helpers that made a group of their own are found by walking the
-/// child's descendants. Nothing is ever looked up by name.
+/// timeout or cancellation reaches the helpers the child started. Helpers that
+/// made a group of their own are found by walking the child's descendants.
+/// `ProcessTree` decides what may be signalled: never a pid or group that is not
+/// verifiably ours at that moment. Nothing is ever looked up by name.
 struct SubprocessRunner: Sendable {
     let executableURL: URL
     var timeout: TimeInterval = 20
@@ -96,6 +97,7 @@ struct SubprocessRunner: Sendable {
         } catch {
             throw CodexUsageError.commandFailed(-1, "failed to launch")
         }
+        termination.launched()
         termination.terminateIfRequestedBeforeLaunch()
 
         let stdoutCell = OSAllocatedUnfairLock(initialState: Data())
@@ -124,12 +126,13 @@ struct SubprocessRunner: Sendable {
         Self.queue.asyncAfter(deadline: .now() + timeout, execute: timeoutItem)
 
         process.waitUntilExit()
+        termination.childExited()
+        timeoutItem.cancel()
         // A helper that outlives the child keeps the pipes open; it must not hang the run.
         if drains.wait(timeout: .now() + killGrace) == .timedOut {
             termination.killLeftovers()
             _ = drains.wait(timeout: .now() + killGrace + 5)
         }
-        timeoutItem.cancel()
 
         return CodexUsageService.CommandResult(
             terminationStatus: process.terminationStatus,
@@ -142,13 +145,15 @@ struct SubprocessRunner: Sendable {
 
 /// Escalation state shared between the timeout timer, the task-cancellation
 /// handler, and the thread waiting on the child. The process reference is
-/// written once, before the run goes concurrent; `requested`, `delivered` and
-/// `timedOut` are the only mutable fields. A cancellation that lands before
-/// the child exists is remembered in `requested` and flushed right after
-/// launch, so it cannot leave the child running to the full timeout.
+/// written once, before the run goes concurrent; everything else is read and
+/// written under the lock, signals included, so that what is known about the
+/// child cannot change between checking it and signalling. A cancellation that
+/// lands before the child exists is remembered in `requested` and flushed right
+/// after launch, so it cannot leave the child running to the full timeout.
 private final class TerminationState: @unchecked Sendable {
     private struct State {
         var process: Process?
+        var tree: ProcessTree?
         var requested = false
         var delivered = false
         var timedOut = false
@@ -173,90 +178,62 @@ private final class TerminationState: @unchecked Sendable {
         state.withLock { $0.process = process }
     }
 
-    /// First request wins and owns the `timedOut` attribution. A request that
-    /// lands before the child exists (or while `run()` is still spawning it)
-    /// only marks `requested` and skips the signal; the launch path flushes
-    /// such a request right after `process.run()` returns.
+    /// Called once, immediately after a successful `process.run()`.
+    func launched() {
+        state.withLock { Self.plant(&$0) }
+    }
+
+    /// Called as soon as `waitUntilExit()` returns: the child's pid is no longer ours.
+    func childExited() {
+        state.withLock { $0.tree?.childExited() }
+    }
+
+    /// First request wins and owns the `timedOut` attribution; a child already
+    /// known to have exited did not time out. A request that lands before the
+    /// child exists (or while `run()` is still spawning it) only marks
+    /// `requested`; the launch path flushes it right after `process.run()`.
     func escalate(markTimedOut: Bool) {
-        let process: Process? = state.withLock { current -> Process? in
-            guard !current.requested else { return nil }
+        let first = state.withLock { current -> Bool in
+            guard !current.requested else { return false }
             current.requested = true
-            current.timedOut = current.timedOut || markTimedOut
-            return current.process
+            current.timedOut = current.timedOut || (markTimedOut && current.tree?.exitObserved == nil)
+            return true
         }
-        guard let process, process.processIdentifier > 0 else { return }
-        claimDeliveryAndDeliver(process)
+        if first { deliver() }
     }
 
     /// Delivers a cancellation that arrived before the child was launched.
-    /// Called once, immediately after a successful `process.run()`.
     func terminateIfRequestedBeforeLaunch() {
-        let process: Process? = state.withLock { current -> Process? in
-            guard current.requested, !current.delivered else { return nil }
-            current.delivered = true
-            return current.process
-        }
-        guard let process, process.processIdentifier > 0 else { return }
-        deliver(process)
+        if isRequested { deliver() }
     }
 
-    /// Claims the single SIGTERM delivery so a flush after launch and an
-    /// escalate that raced it cannot both signal. Exactly one caller wins.
-    private func claimDeliveryAndDeliver(_ process: Process) {
-        let first = state.withLock { current -> Bool in
+    /// The child has exited but something it started still holds its pipes.
+    func killLeftovers() {
+        state.withLock { _ = $0.tree?.signal(SIGKILL) }
+    }
+
+    /// SIGTERM first, SIGKILL after the grace. Claims the single delivery, so a
+    /// flush after launch and an escalate that raced it cannot both signal.
+    private func deliver() {
+        let claimed = state.withLock { current -> Bool in
             guard !current.delivered else { return false }
+            Self.plant(&current)
+            guard current.tree != nil else { return false }
             current.delivered = true
+            current.tree?.signal(SIGTERM)
             return true
         }
-        guard first else { return }
-        deliver(process)
-    }
-
-    /// The child has exited but something in its group still holds its pipes.
-    /// While a member lives the group id cannot be reused.
-    func killLeftovers() {
-        guard let pid = state.withLock({ $0.process?.processIdentifier }), pid > 1 else { return }
-        kill(-pid, SIGKILL)
-    }
-
-    /// SIGTERM first, SIGKILL after the grace, to the whole tree. The escaped
-    /// helpers are listed before the first signal, while the tree is intact.
-    private func deliver(_ process: Process) {
-        let pid = process.processIdentifier
-        guard pid > 1 else { return }
-        let descendants = process.isRunning ? Self.descendants(of: pid) : []
-        Self.signal(process, descendants, SIGTERM)
+        guard claimed else { return }
+        // Not cancelled when the run returns: a helper that ignores SIGTERM and holds no pipe
+        // still has to die. Every target is verified again when the grace ends.
         SubprocessRunner.queue.asyncAfter(deadline: .now() + killGrace) {
-            Self.signal(process, descendants, SIGKILL)
+            self.killLeftovers()
         }
     }
 
-    private struct Descendant: Sendable {
-        let pid: pid_t
-        let group: pid_t
-    }
-
-    private static func signal(_ process: Process, _ descendants: [Descendant], _ number: Int32) {
-        let pid = process.processIdentifier
-        kill(-pid, number)
-        if process.isRunning { kill(pid, number) }
-        for descendant in descendants where getpgid(descendant.pid) == descendant.group {
-            kill(descendant.pid, number)
-        }
-    }
-
-    private static func descendants(of root: pid_t) -> [Descendant] {
-        var found: [Descendant] = []
-        var seen: Set<pid_t> = [root]
-        var pending = [root]
-        while let parent = pending.popLast() {
-            var children = [pid_t](repeating: 0, count: 256)
-            let count = proc_listchildpids(parent, &children, Int32(children.count * MemoryLayout<pid_t>.stride))
-            for child in children.prefix(max(0, Int(count))) where child > 1 && seen.insert(child).inserted {
-                found.append(Descendant(pid: child, group: getpgid(child)))
-                pending.append(child)
-            }
-        }
-        return found
+    private static func plant(_ current: inout State) {
+        guard let process = current.process, process.processIdentifier > 1 else { return }
+        if current.tree == nil { current.tree = ProcessTree(root: process.processIdentifier) }
+        if process.isRunning { current.tree?.adopt() }
     }
 }

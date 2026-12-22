@@ -95,6 +95,7 @@ final class DirectUsageClientTests: XCTestCase {
                 now: { [state] in state.withLock { $0.now } })
         }
         func advance(_ seconds: TimeInterval) { state.withLock { $0.now += seconds } }
+        var date: Date { state.withLock { $0.now } }
         var count: Int { state.withLock { $0.requests.count } }
     }
 
@@ -152,7 +153,7 @@ final class DirectUsageClientTests: XCTestCase {
             harness.state.withLock { $0.status = 429; $0.retryAfter = retryAfter }
             let limited = await client.claude(configDir: nil)
             XCTAssertNil(limited)
-            harness.state.withLock { $0.status = 200; $0.token = "token-two" }
+            harness.state.withLock { $0.status = 200 }
             harness.advance(pause - 1)
             let paused = await client.claude(configDir: nil)
             XCTAssertNil(paused)
@@ -175,6 +176,7 @@ final class DirectUsageClientTests: XCTestCase {
         XCTAssertEqual(request.timeoutInterval, 10)
         for status in [302, 401, 403, 429, 500] {
             harness.state.withLock { $0.status = status }
+            harness.advance(DirectUsageClient.rateLimitDefaultPause)
             let failed = await harness.client.zai()
             XCTAssertNil(failed, "\(status)")
         }
@@ -185,6 +187,146 @@ final class DirectUsageClientTests: XCTestCase {
         let noClaude = await throwing.claude(configDir: nil)
         XCTAssertNil(noZai)
         XCTAssertNil(noClaude)
+    }
+
+    func testClaudeCacheIsNotUsedForAReadingFromTheFuture() async {
+        let harness = Harness()
+        let client = harness.client
+        _ = await client.claude(configDir: nil)
+        harness.advance(-10)
+        _ = await client.claude(configDir: nil)
+        XCTAssertEqual(harness.count, 2, "a clock moved back must not keep the cache alive")
+    }
+
+    func testClaudeRateLimitHoldsTheFallbackForFiveMinutesAtATime() async {
+        let harness = Harness()
+        let client = harness.client
+        harness.state.withLock { $0.status = 429; $0.retryAfter = "1800" }
+        for (advance, fallback) in [(0.0, false), (299, false), (1, true), (1, false), (298, false), (1, true)] {
+            harness.advance(advance)
+            let result = await client.claudeResult(configDir: nil)
+            guard case .rateLimited = result else {
+                XCTAssertTrue(fallback, "\(harness.date.timeIntervalSince(Self.now))")
+                continue
+            }
+            XCTAssertFalse(fallback, "\(harness.date.timeIntervalSince(Self.now))")
+        }
+        XCTAssertEqual(harness.count, 1)
+    }
+
+    func testClaudeRepeatedRateLimitsDoNotPostponeTheFallback() async {
+        let harness = Harness()
+        let client = harness.client
+        harness.state.withLock { $0.status = 429; $0.retryAfter = "100" }
+        var due: [TimeInterval] = []
+        for _ in 0..<5 {
+            if case .unavailable = await client.claudeResult(configDir: nil) {
+                due.append(harness.date.timeIntervalSince(Self.now))
+            }
+            harness.advance(100)
+        }
+        XCTAssertEqual(harness.count, 5, "every pause ran out, so each step asked again and got another 429")
+        XCTAssertEqual(due, [300])
+    }
+
+    func testAShortRetryAfterStillStartsNoImmediateFallback() async {
+        let harness = Harness()
+        let client = harness.client
+        harness.state.withLock { $0.status = 429; $0.retryAfter = "0" }
+        for _ in 0..<2 {
+            guard case .rateLimited = await client.claudeResult(configDir: nil) else { return XCTFail("fallback at once") }
+            harness.advance(30)
+        }
+    }
+
+    func testAChangedCredentialLiftsThePause() async {
+        let harness = Harness()
+        let key = OSAllocatedUnfairLock(initialState: "zai-one")
+        let client = DirectUsageClient(
+            loadClaudeToken: { [state = harness.state] _ in state.withLock { $0.token } },
+            loadZaiKey: { key.withLock { $0 } },
+            transport: { [state = harness.state] request in
+                state.withLock { $0.requests.append(request); return ($0.body, $0.status, $0.retryAfter) }
+            },
+            now: { [state = harness.state] in state.withLock { $0.now } })
+        harness.state.withLock { $0.status = 429 }
+        _ = await client.claudeResult(configDir: nil)
+        _ = await client.zaiResult()
+        guard case .rateLimited = await client.zaiResult() else { return XCTFail("still paused") }
+        XCTAssertEqual(harness.count, 2)
+
+        harness.state.withLock { $0.status = 200; $0.token = "token-two" }
+        let claude = await client.claude(configDir: nil)
+        XCTAssertNotNil(claude)
+        harness.state.withLock { $0.body = Self.zaiBody() }
+        key.withLock { $0 = "zai-two" }
+        let zai = await client.zai()
+        XCTAssertNotNil(zai)
+        XCTAssertEqual(harness.count, 4)
+    }
+
+    func testZaiRateLimitRunsNeitherTheDirectReadNorCodexBar() async throws {
+        let harness = Harness()
+        let client = harness.client
+        harness.state.withLock { $0.status = 429; $0.retryAfter = "600" }
+        let calls = OSAllocatedUnfairLock(initialState: 0)
+        let service = MultiUsageService(commandRunner: { arguments in
+            if arguments[2] == "zai" { calls.withLock { $0 += 1 } }
+            return .init(terminationStatus: 1, stdout: Data(), stderr: Data())
+        }, zaiDirect: { await client.zaiResult() }, retryDelay: 0)
+        let disabled = Set(ProviderID.allCases.filter { $0 != .zai })
+        for _ in 0..<2 {
+            let snapshot = await service.fetchAll(disabled: disabled)
+            let section = try XCTUnwrap(snapshot.sections.first { $0.provider == .zai })
+            XCTAssertEqual(section.failureReason, .providerError, "temporary, so the last good value is kept")
+            XCTAssertTrue(section.failureText?.contains("一時制限中") == true)
+            harness.advance(599)
+        }
+        XCTAssertEqual(calls.withLock { $0 }, 0)
+        XCTAssertEqual(harness.count, 1)
+        harness.state.withLock { $0.status = 200; $0.body = Self.zaiBody() }
+        harness.advance(1)
+        let resumed = await service.fetchAll(disabled: disabled)
+        XCTAssertEqual(resumed.sections.first { $0.provider == .zai }?.windows.first?.leftPercent, 99)
+        XCTAssertEqual(calls.withLock { $0 }, 0)
+    }
+
+    func testClaudeRateLimitStartsNoCodexBarForFiveMinutesAndKeepsTheLastValue() async throws {
+        let account = ClaudeCLIAccount(label: "A", configDir: "/h/.claude-a")
+        let harness = Harness()
+        let client = harness.client
+        let runs = OSAllocatedUnfairLock(initialState: 0)
+        let probes = OSAllocatedUnfairLock(initialState: 0)
+        let usage = ClaudeCLIUsage(
+            runner: { _, _ in runs.withLock { $0 += 1 }; return Self.codexBarResult() },
+            loginProbe: { _ in probes.withLock { $0 += 1 }; return .init(status: .loggedIn) },
+            direct: { await client.claudeResult(configDir: $0) })
+        let start = Self.now
+        await usage.refreshNow([account], timeZone: .current, now: { start })
+
+        harness.state.withLock { $0.status = 429; $0.retryAfter = "1800" }
+        for offset in [150.0, 225, 449] {
+            harness.advance(offset - harness.date.timeIntervalSince(start))
+            await usage.refreshNow([account], timeZone: .current, now: { start + offset })
+        }
+        XCTAssertEqual(runs.withLock { $0 }, 0)
+        XCTAssertEqual(probes.withLock { $0 }, 0)
+        var section = try XCTUnwrap(usage.section(accounts: [account], now: start + 449, timeZone: .current)).section
+        XCTAssertEqual(section.windows.map(\.title), ["5h", "Weekly", "Fable only"])
+        XCTAssertEqual(section.accounts[0].failureReason, .providerError, "temporary, never a logout")
+
+        harness.advance(1)
+        await usage.refreshNow([account], timeZone: .current, now: { start + 450 })
+        XCTAssertEqual(runs.withLock { $0 }, 1, "five minutes after the 429")
+        section = try XCTUnwrap(usage.section(accounts: [account], now: start + 450, timeZone: .current)).section
+        XCTAssertEqual(section.windows.map(\.leftPercent), [70])
+        XCTAssertNil(section.accounts[0].failureReason)
+
+        harness.advance(75)
+        await usage.refreshNow([account], timeZone: .current, now: { start + 525 })
+        XCTAssertEqual(runs.withLock { $0 }, 1)
+        section = try XCTUnwrap(usage.section(accounts: [account], now: start + 525, timeZone: .current)).section
+        XCTAssertEqual(section.windows.map(\.leftPercent), [70])
     }
 
     private static func codexBarResult() -> CodexUsageService.CommandResult {
@@ -200,7 +342,7 @@ final class DirectUsageClientTests: XCTestCase {
         let usage = ClaudeCLIUsage(
             runner: { _, _ in runs.withLock { $0 += 1 }; return Self.codexBarResult() },
             loginProbe: { _ in probes.withLock { $0 += 1 }; return .init(status: .loggedIn) },
-            direct: { await client.claude(configDir: $0) })
+            direct: { await client.claudeResult(configDir: $0) })
         let start = Self.now
         await usage.refreshNow([account], timeZone: .current, now: { start })
         XCTAssertEqual(runs.withLock { $0 }, 0)
@@ -261,7 +403,7 @@ final class DirectUsageClientTests: XCTestCase {
             let service = MultiUsageService(commandRunner: { arguments in
                 if arguments[2] == "zai" { calls.withLock { $0.append(arguments) } }
                 return .init(terminationStatus: 0, stdout: Data(#"[{"provider":"zai","usage":{"primary":{"usedPercent":10,"windowMinutes":300}}}]"#.utf8), stderr: Data())
-            }, zaiDirect: { answer }, retryDelay: 0)
+            }, zaiDirect: { answer.map(DirectUsageResult.success) ?? .unavailable }, retryDelay: 0)
             let snapshot = await service.fetchAll(disabled: Set(ProviderID.allCases.filter { $0 != .zai }))
             let section = try XCTUnwrap(snapshot.sections.first { $0.provider == .zai })
             XCTAssertEqual(calls.withLock { $0.count }, expected)

@@ -125,3 +125,76 @@ final class SubprocessRunnerTests: XCTestCase {
         XCTAssertFalse(outcome.result?.timedOut ?? true)
     }
 }
+
+/// A signal that arrives late must find the same process, or send nothing.
+final class ProcessTreeTests: XCTestCase {
+    private func sleeper() throws -> Process {
+        let process = Process()
+        process.executableURL = URL(fileURLWithPath: "/bin/sleep")
+        process.arguments = ["30"]
+        try process.run()
+        addTeardownBlock { if process.isRunning { kill(process.processIdentifier, SIGKILL) } }
+        return process
+    }
+
+    /// A shell that leaves a helper behind in its own process group and exits.
+    private func orphanedHelper() throws -> (group: pid_t, helper: pid_t) {
+        let process = Process()
+        let output = Pipe()
+        process.executableURL = URL(fileURLWithPath: "/bin/sh")
+        process.arguments = ["-c", "/bin/sleep 30 >/dev/null 2>&1 & echo $!"]
+        process.standardOutput = output
+        try process.run()
+        let text = String(decoding: output.fileHandleForReading.readDataToEndOfFile(), as: UTF8.self)
+        process.waitUntilExit()
+        let helper = try XCTUnwrap(pid_t(text.trimmingCharacters(in: .whitespacesAndNewlines)))
+        addTeardownBlock { kill(helper, SIGKILL) }
+        return (process.processIdentifier, helper)
+    }
+
+    /// The same pid with another start time: what a reused pid looks like to a stale record.
+    private func stale(_ pid: pid_t) throws -> ProcessIdentity {
+        let real = try XCTUnwrap(ProcessIdentity.entry(pid)).identity
+        return ProcessIdentity(pid: pid, started: .init(seconds: real.started.seconds - 1,
+                                                        microseconds: real.started.microseconds), uid: real.uid)
+    }
+
+    func testNothingIsSentToAPidThatIsNoLongerTheSameProcess() throws {
+        let other = try sleeper()
+        let pid = other.processIdentifier
+        let old = try stale(pid)
+
+        XCTAssertFalse(old.signal(SIGKILL))
+        for child in [old, nil] {
+            for exit in [ProcessIdentity.Moment.now, nil] {
+                var tree = ProcessTree(root: pid, child: child, exitObserved: exit)
+                XCTAssertEqual(tree.signal(SIGKILL), [])
+            }
+        }
+        usleep(100_000)
+        XCTAssertTrue(other.isRunning)
+    }
+
+    func testAChildThatIsStillOursIsSignalled() throws {
+        let child = try sleeper()
+        var tree = ProcessTree(root: child.processIdentifier)
+        tree.adopt()
+
+        XCTAssertNotNil(tree.child)
+        XCTAssertEqual(tree.signal(SIGKILL), [child.processIdentifier])
+        child.waitUntilExit()
+        XCTAssertEqual(tree.signal(SIGKILL), [])
+    }
+
+    func testLeftoversAreOnlyMembersStartedBeforeTheExitWasObserved() throws {
+        let (group, helper) = try orphanedHelper()
+
+        var early = ProcessTree(root: group, exitObserved: .init(seconds: 1, microseconds: 0))
+        XCTAssertEqual(early.signal(SIGKILL), [])
+        XCTAssertEqual(kill(helper, 0), 0)
+
+        var tree = ProcessTree(root: group)
+        tree.childExited()
+        XCTAssertEqual(tree.signal(SIGKILL), [helper])
+    }
+}

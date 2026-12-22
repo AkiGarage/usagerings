@@ -58,7 +58,8 @@ final class GeminiHeadlessSession: GeminiFallbackSession, @unchecked Sendable {
     private let lock = NSLock()
     private var generation = 0
     private var stops = 0
-    private var signingIn = false
+    /// `stops` when the open sign-in started: a later stop ends it at once, before its window is gone.
+    private var signingIn: Int?
     // Only accessed on queue.
     private var signInProcess: Process?
 
@@ -85,7 +86,7 @@ final class GeminiHeadlessSession: GeminiFallbackSession, @unchecked Sendable {
         }
     }
 
-    private var isSigningIn: Bool { lock.withLock { signingIn } }
+    private var isSigningIn: Bool { lock.withLock { signingIn == stops } }
     var isAvailable: Bool { !isSigningIn && signInState != nil && executable() != nil }
     var needsSignIn: Bool { !isSigningIn && signInState == nil && executable() != nil }
 
@@ -105,11 +106,20 @@ final class GeminiHeadlessSession: GeminiFallbackSession, @unchecked Sendable {
             if Self.command(pid) == command { kill(pid, SIGKILL) }
         }
         // Chrome may still own the profile after an app restart. Never send a URL to that instance.
+        // A stale lock whose pid now belongs to something else is left for Chrome to replace.
         if let target = try? fm.destinationOfSymbolicLink(atPath: directory.appendingPathComponent("SingletonLock").path),
-           let last = target.split(separator: "-").last, let pid = pid_t(last), pid > 1, kill(pid, 0) == 0 {
+           let last = target.split(separator: "-").last, let pid = pid_t(last), pid > 1,
+           let command = Self.command(pid), Self.usesProfile(command, executable: path, profile: directory) {
             throw GeminiReadError.failed
         }
         return path
+    }
+
+    /// Any launch of this Chrome on exactly this profile, headless or not.
+    static func usesProfile(_ command: String, executable: String, profile: URL) -> Bool {
+        guard command.hasPrefix(executable + " ") else { return false }
+        let argument = " --user-data-dir=" + profile.path
+        return command.hasSuffix(argument) || command.contains(argument + " --")
     }
 
     private static func command(_ pid: pid_t) -> String? {
@@ -117,6 +127,7 @@ final class GeminiHeadlessSession: GeminiFallbackSession, @unchecked Sendable {
         ps.executableURL = URL(fileURLWithPath: "/bin/ps")
         ps.arguments = ["-ww", "-p", String(pid), "-o", "command="]
         ps.standardOutput = output
+        ps.environment = ["LC_ALL": "en_US.UTF-8"] // otherwise a non-ASCII profile path is escaped
         do { try ps.run() } catch { return nil }
         let data = output.fileHandleForReading.readDataToEndOfFile()
         ps.waitUntilExit()
@@ -157,25 +168,35 @@ final class GeminiHeadlessSession: GeminiFallbackSession, @unchecked Sendable {
         return result
     }
 
+    func stop() { requestStop() }
+
     /// Returns once any read in flight has reaped its child and the sign-in window is gone.
-    func stop() {
+    func stopAndWait() { _ = requestStop().wait(timeout: .now() + 5) }
+
+    /// Invalidates everything now and ends the processes on the queue, ahead of any later read or sign-in.
+    @discardableResult
+    private func requestStop() -> DispatchSemaphore {
         lock.withLock {
             generation += 1
             stops += 1
         }
-        queue.sync {
+        let done = DispatchSemaphore(value: 0)
+        queue.async { [self] in
+            defer { done.signal() }
             guard let process = signInProcess, process.isRunning else { return }
             process.terminate()
-            for _ in 0..<40 where process.isRunning { usleep(25_000) }
+            let deadline = ProcessInfo.processInfo.systemUptime + 1
+            while process.isRunning, ProcessInfo.processInfo.systemUptime < deadline { usleep(25_000) }
             if process.isRunning { kill(process.processIdentifier, SIGKILL) }
         }
+        return done
     }
 
     /// Opens a plain window with no debugging connection; true once the user has closed it.
     func signIn() async -> Bool {
         let token: Int? = lock.withLock {
-            guard !signingIn else { return nil }
-            signingIn = true
+            guard signingIn != stops else { return nil }
+            signingIn = stops
             generation += 1 // a read in flight would hold the profile
             return stops
         }
@@ -188,11 +209,12 @@ final class GeminiHeadlessSession: GeminiFallbackSession, @unchecked Sendable {
                     process.arguments = Self.arguments(directory, signIn: true)
                     process.standardError = FileHandle.nullDevice
                     process.standardOutput = FileHandle.nullDevice
+                    guard lock.withLock({ stops == token }) else { throw GeminiReadError.failed }
                     try process.run()
                     signInProcess = process
                     watchSignIn(process, token: token, sawWindow: false, completion: continuation)
                 } catch {
-                    lock.withLock { signingIn = false }
+                    lock.withLock { if signingIn == token { signingIn = nil } }
                     continuation.resume(returning: false)
                 }
             }
@@ -203,9 +225,10 @@ final class GeminiHeadlessSession: GeminiFallbackSession, @unchecked Sendable {
     private func watchSignIn(_ process: Process, token: Int, sawWindow: Bool,
                              completion: CheckedContinuation<Bool, Never>) {
         guard process.isRunning else {
-            signInProcess = nil
+            // A stopped window can be noticed after its successor has already started.
+            if signInProcess === process { signInProcess = nil }
             let closedByUser = lock.withLock {
-                signingIn = false
+                if signingIn == token { signingIn = nil }
                 return stops == token
             }
             if closedByUser && signInState != .confirmed { save(.pending) }

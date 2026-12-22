@@ -1,4 +1,5 @@
 import Combine
+import os
 import XCTest
 @testable import CodexUsageWidget
 
@@ -88,6 +89,33 @@ final class StoreLifecycleTests: XCTestCase {
         XCTAssertEqual(runner.calls("zai"), 2)
         XCTAssertEqual(runner.maximumActiveZaiCalls, 1)
         XCTAssertEqual(displayedPercentages, [78], "Only the new generation may update the display")
+    }
+
+    func testStopCancelsTheFetchWithoutCountingAFailureAndARestartFetchesAgain() async throws {
+        let log = FileManager.default.temporaryDirectory.appendingPathComponent("ur-stop-\(UUID().uuidString).log")
+        defer { try? FileManager.default.removeItem(at: log) }
+        let calls = OSAllocatedUnfairLock(initialState: 0)
+        // Every attempt fails and waits a minute before its retry: only cancellation can end a fetch.
+        let service = MultiUsageService(commandRunner: { _ in
+            calls.withLock { $0 += 1 }
+            return .init(terminationStatus: 1, stdout: Data(), stderr: Data(), timedOut: true)
+        }, retryDelay: 1, sleep: { _ in try await Task.sleep(for: .seconds(60)) }, jitter: { 0 },
+                                        failureLog: FetchFailureLog(fileURL: log))
+        let store = MultiUsageStore(service: service, snapshotURLs: [], preferences: makePreferences())
+        var snapshotUpdates = 0
+        let subscription = store.$snapshot.dropFirst().sink { _ in snapshotUpdates += 1 }
+        defer { subscription.cancel(); store.stop() }
+
+        for run in 1...4 {
+            store.start()
+            try await waitUntil("fetch \(run) starts") { calls.withLock { $0 } == run }
+            store.stop()
+            try await waitUntil("fetch \(run) is cancelled") { !store.isRefreshing }
+        }
+        XCTAssertEqual(snapshotUpdates, 0)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: log.path), "a cancelled fetch is not a failure")
+        store.refreshDue()
+        try await waitUntil("the breaker stayed closed") { calls.withLock { $0 } == 5 }
     }
 
     func testMultiUsageStoreReplacementOpacityHUDKeepsItsOwnLifetime() async throws {

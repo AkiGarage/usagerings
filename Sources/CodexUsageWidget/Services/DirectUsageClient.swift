@@ -98,11 +98,25 @@ enum DirectUsageParser {
     }
 }
 
+/// A rate limit is kept apart from "unavailable": falling back at once would hit the same limit again.
+enum DirectUsageResult: Sendable {
+    case success(ProviderSection)
+    /// The other route is the right one.
+    case unavailable
+    case rateLimited(until: Date)
+
+    var section: ProviderSection? {
+        if case .success(let section) = self { section } else { nil }
+    }
+}
+
 final class DirectUsageClient: Sendable {
     static let timeout: TimeInterval = 10
     static let claudeMinimumInterval: TimeInterval = 120
     static let rateLimitDefaultPause: TimeInterval = 300
     static let rateLimitMaximumPause: TimeInterval = 1800
+    /// While Claude is rate limited the CLI, which may use another allowance, is let through this often.
+    static let claudeFallbackInterval: TimeInterval = 300
     static let zaiEndpoint = URL(string: "https://api.z.ai/api/monitor/usage/quota/limit")!
 
     private struct ClaudeEntry {
@@ -111,9 +125,18 @@ final class DirectUsageClient: Sendable {
         var section: ProviderSection?
     }
 
+    /// A pause belongs to one credential; only its digest is kept.
+    private struct Limit {
+        var tokenDigest: SHA256.Digest
+        var until: Date
+        /// Claude only: the first 429 of this run of limits, or the last fallback since.
+        var fallbackAt: Date
+    }
+
     private struct State {
         var claude: [String: ClaudeEntry] = [:]
-        var pausedUntil: [String: Date] = [:]
+        var claudeLimits: [String: Limit] = [:]
+        var zaiLimit: Limit?
     }
 
     private let loadClaudeToken: ClaudeResetGrantsClient.LoadToken
@@ -139,47 +162,88 @@ final class DirectUsageClient: Sendable {
     }
 
     func claude(configDir: String?) async -> ProviderSection? {
+        await claudeResult(configDir: configDir).section
+    }
+
+    func claudeResult(configDir: String?) async -> DirectUsageResult {
         let key = configDir ?? ""
         guard let token = try? await loadClaudeToken(configDir), Self.isUsable(token) else {
             state.withLock { $0.claude[key] = nil }
-            return nil
+            return .unavailable
         }
         let digest = SHA256.hash(data: Data(token.utf8))
         let started = now()
-        let (answered, cached) = state.withLock { s -> (Bool, ProviderSection?) in
-            if let until = s.pausedUntil[key], started < until { return (true, nil) }
+        let answered = state.withLock { s -> DirectUsageResult? in
+            if let limit = s.claudeLimits[key], limit.tokenDigest == digest, started < limit.until {
+                return Self.claudeLimited(&s, key: key, now: started)
+            }
             guard let entry = s.claude[key], entry.tokenDigest == digest,
-                  started.timeIntervalSince(entry.requestedAt) < Self.claudeMinimumInterval else { return (false, nil) }
-            guard let section = entry.section else { return (true, nil) }
+                  (0..<Self.claudeMinimumInterval).contains(started.timeIntervalSince(entry.requestedAt)) else { return nil }
+            guard let section = entry.section else { return .unavailable }
             let passed = section.windows.contains { $0.resetAt.map { $0 <= started } == true }
-            return passed ? (false, nil) : (true, section)
+            return passed ? nil : .success(section)
         }
-        if answered { return cached }
+        if let answered { return answered }
 
         let request = ClaudeResetGrantsClient.request(token: token, timeout: Self.timeout)
         let response = try? await transport(request)
         let received = now()
         let section = response.flatMap { $0.1 == 200 ? DirectUsageParser.claude($0.0, observedAt: received) : nil }
-        state.withLock { s in
-            s.claude[key] = ClaudeEntry(tokenDigest: digest, requestedAt: started, section: section)
+        return state.withLock { s in
             if let response, response.1 == 429 {
-                s.pausedUntil[key] = received.addingTimeInterval(Self.pause(response.2, now: received))
+                // Another 429 soon after the last pause continues the run, so the fallback stays due.
+                let running = s.claudeLimits[key].flatMap {
+                    $0.tokenDigest == digest && received < $0.until + Self.claudeFallbackInterval ? $0 : nil
+                }
+                s.claude[key] = nil
+                s.claudeLimits[key] = Limit(tokenDigest: digest,
+                                            until: received.addingTimeInterval(Self.pause(response.2, now: received)),
+                                            fallbackAt: running?.fallbackAt ?? received)
+                return Self.claudeLimited(&s, key: key, now: received)
             }
+            s.claudeLimits[key] = nil
+            s.claude[key] = ClaudeEntry(tokenDigest: digest, requestedAt: started, section: section)
+            return section.map(DirectUsageResult.success) ?? .unavailable
         }
-        return section
+    }
+
+    private static func claudeLimited(_ s: inout State, key: String, now: Date) -> DirectUsageResult {
+        guard var limit = s.claudeLimits[key] else { return .unavailable }
+        guard now.timeIntervalSince(limit.fallbackAt) >= claudeFallbackInterval else { return .rateLimited(until: limit.until) }
+        limit.fallbackAt = now
+        s.claudeLimits[key] = limit
+        return .unavailable
     }
 
     func zai() async -> ProviderSection? {
+        await zaiResult().section
+    }
+
+    func zaiResult() async -> DirectUsageResult {
         guard let key = (try? loadZaiKey())?.trimmingCharacters(in: .whitespacesAndNewlines),
-              Self.isUsable(key) else { return nil }
+              Self.isUsable(key) else { return .unavailable }
+        let digest = SHA256.hash(data: Data(key.utf8))
+        let started = now()
+        let pausedUntil = state.withLock { s in
+            s.zaiLimit.flatMap { $0.tokenDigest == digest && started < $0.until ? $0.until : nil }
+        }
+        if let pausedUntil { return .rateLimited(until: pausedUntil) }
         var request = URLRequest(url: Self.zaiEndpoint)
         request.httpMethod = "GET"
         request.timeoutInterval = Self.timeout
         request.setValue("Bearer \(key)", forHTTPHeaderField: "Authorization")
         request.setValue("application/json", forHTTPHeaderField: "Accept")
         request.httpShouldHandleCookies = false
-        guard let response = try? await transport(request), response.1 == 200 else { return nil }
-        return DirectUsageParser.zai(response.0, observedAt: now())
+        guard let response = try? await transport(request) else { return .unavailable }
+        let received = now()
+        if response.1 == 429 {
+            let until = received.addingTimeInterval(Self.pause(response.2, now: received))
+            state.withLock { $0.zaiLimit = Limit(tokenDigest: digest, until: until, fallbackAt: received) }
+            return .rateLimited(until: until)
+        }
+        guard response.1 == 200,
+              let section = DirectUsageParser.zai(response.0, observedAt: received) else { return .unavailable }
+        return .success(section)
     }
 
     private static func isUsable(_ secret: String) -> Bool {

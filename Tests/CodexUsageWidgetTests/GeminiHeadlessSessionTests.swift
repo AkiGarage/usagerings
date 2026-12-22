@@ -61,14 +61,16 @@ final class GeminiHeadlessSessionTests: XCTestCase {
         XCTAssertFalse(GeminiHeadlessSession.hasBothWindows("Current usage\n23% used"))
     }
 
-    private func fakeBrowser(page: String) throws -> String {
+    private func fakeBrowser(page: String, stubborn: Bool = false) throws -> String {
         let directory = scratch()
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
         let url = directory.appendingPathComponent("fake-browser")
         let value = String(decoding: try JSONEncoder().encode(page), as: UTF8.self)
         let script = """
         #!/usr/bin/env python3
-        import json, os
+        import json, os, signal, time
+        if \(stubborn ? "True" : "False"):
+            signal.signal(signal.SIGTERM, signal.SIG_IGN)
         buffer = b""
         while True:
             chunk = os.read(3, 65536)
@@ -82,6 +84,8 @@ final class GeminiHeadlessSessionTests: XCTestCase {
                 if request["method"] == "Runtime.evaluate":
                     result = {"result": {"value": \(value)}}
                 os.write(4, json.dumps({"id": request["id"], "result": result}).encode() + b"\\0")
+        if \(stubborn ? "True" : "False"):
+            time.sleep(30)
         """
         try script.write(to: url, atomically: true, encoding: .utf8)
         try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: url.path)
@@ -146,5 +150,115 @@ final class GeminiHeadlessSessionTests: XCTestCase {
             XCTAssertLessThan(Date().timeIntervalSince(started), 8)
             XCTAssertFalse(FileManager.default.fileExists(atPath: profile.appendingPathComponent("headless.pid").path))
         }
+    }
+
+    private func lock(_ profile: URL, heldBy pid: pid_t) throws {
+        try FileManager.default.createDirectory(at: profile, withIntermediateDirectories: true)
+        try FileManager.default.createSymbolicLink(atPath: profile.appendingPathComponent("SingletonLock").path,
+                                                   withDestinationPath: "some-host-\(pid)")
+    }
+
+    /// A shell waiting on its stdin, with whatever arguments the test wants `ps` to show.
+    private func process(arguments: [String]) throws -> pid_t {
+        let process = Process()
+        process.executableURL = URL(fileURLWithPath: "/bin/sh")
+        process.arguments = ["-c", "read line"] + arguments
+        process.standardInput = Pipe()
+        try process.run()
+        addTeardownBlock { if process.isRunning { kill(process.processIdentifier, SIGKILL) } }
+        return process.processIdentifier
+    }
+
+    func testStaleLockOfAnUnrelatedProcessDoesNotBlock() async throws {
+        let profile = scratch()
+        try lock(profile, heldBy: try process(arguments: ["unrelated", "--user-data-dir=" + profile.path, "--x"]))
+        let session = GeminiHeadlessSession(profile: profile, executable: { "/usr/bin/true" })
+        let closed = await session.signIn()
+        XCTAssertTrue(closed, "a live pid that is not Chrome on this profile is a stale lock")
+    }
+
+    func testLockHeldByChromeOnThisProfileStillBlocks() async throws {
+        let profile = scratch()
+        // "/bin/sh" stands in for Chrome: the lock holder runs this executable with this profile.
+        try lock(profile, heldBy: try process(arguments: ["--user-data-dir=" + profile.path, "--no-first-run"]))
+        let shell = GeminiHeadlessSession(profile: profile, executable: { "/bin/sh" })
+        let opened = await shell.signIn()
+        XCTAssertFalse(opened)
+    }
+
+    func testOnlyThisChromeOnExactlyThisProfileHoldsTheLock() {
+        let profile = URL(fileURLWithPath: "/tmp/Application Support/Session")
+        let exe = "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome"
+        for signIn in [false, true] {
+            let command = ([exe] + GeminiHeadlessSession.arguments(profile, signIn: signIn)).joined(separator: " ")
+            XCTAssertTrue(GeminiHeadlessSession.usesProfile(command, executable: exe, profile: profile))
+        }
+        let argument = "--user-data-dir=" + profile.path
+        XCTAssertTrue(GeminiHeadlessSession.usesProfile("\(exe) \(argument)", executable: exe, profile: profile))
+        for other in ["\(exe) \(argument) Copy --no-first-run", "\(exe) \(argument)/nested",
+                      "/usr/bin/other \(argument) --no-first-run", "\(exe) --no-first-run", ""] {
+            XCTAssertFalse(GeminiHeadlessSession.usesProfile(other, executable: exe, profile: profile), other)
+        }
+    }
+
+    /// A read against a browser that ignores both the closed pipes and SIGTERM, so ending it takes a while.
+    private func busySession() async throws -> (session: GeminiHeadlessSession, profile: URL,
+                                                read: Task<Result<String, GeminiReadError>, Never>, child: pid_t) {
+        let profile = scratch()
+        let browser = try fakeBrowser(page: "{}", stubborn: true)
+        let closing = GeminiHeadlessSession(profile: profile, executable: { "/usr/bin/true" })
+        _ = await closing.signIn()
+        let session = GeminiHeadlessSession(profile: profile, executable: { browser })
+        let read = Task { await session.read() }
+        let pidFile = profile.appendingPathComponent("headless.pid")
+        for _ in 0..<500 where !FileManager.default.fileExists(atPath: pidFile.path) {
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        try await Task.sleep(for: .milliseconds(300))
+        let child = try XCTUnwrap(pid_t(try String(contentsOf: pidFile, encoding: .utf8)))
+        return (session, profile, read, child)
+    }
+
+    func testStopReturnsAtOnceWhileTheQueueIsBusy() async throws {
+        let (session, profile, read, child) = try await busySession()
+        let started = Date()
+        session.stop()
+        XCTAssertLessThan(Date().timeIntervalSince(started), 0.2)
+        _ = await read.value
+        XCTAssertLessThan(Date().timeIntervalSince(started), 4)
+        XCTAssertNotEqual(kill(child, 0), 0, "the browser was killed and reaped")
+        XCTAssertFalse(FileManager.default.fileExists(atPath: profile.appendingPathComponent("headless.pid").path))
+    }
+
+    func testStopAndWaitLeavesNoBrowserBehind() async throws {
+        let (session, profile, read, child) = try await busySession()
+        session.stopAndWait()
+        XCTAssertNotEqual(kill(child, 0), 0)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: profile.appendingPathComponent("headless.pid").path))
+        _ = await read.value
+    }
+
+    func testSignInRightAfterAStopOpensAFreshWindow() async throws {
+        let profile = scratch()
+        let folder = scratch()
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        let marker = folder.appendingPathComponent("opened")
+        let window = folder.appendingPathComponent("window")
+        // The first window stays open until it is stopped; the next one is closed by the "user" at once.
+        try "#!/bin/sh\nif [ -e '\(marker.path)' ]; then exit 0; fi\n: > '\(marker.path)'\nexec /bin/sleep 30\n"
+            .write(to: window, atomically: true, encoding: .utf8)
+        try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: window.path)
+        let session = GeminiHeadlessSession(profile: profile, executable: { window.path })
+        let first = Task { await session.signIn() }
+        for _ in 0..<500 where !FileManager.default.fileExists(atPath: marker.path) {
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        session.stop()
+        let second = await session.signIn()
+        XCTAssertTrue(second)
+        let stopped = await first.value
+        XCTAssertFalse(stopped)
+        XCTAssertTrue(session.isAvailable, "no sign-in is left marked as open")
+        XCTAssertEqual(session.signInState, .pending)
     }
 }

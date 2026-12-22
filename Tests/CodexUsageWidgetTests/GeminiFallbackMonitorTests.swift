@@ -145,6 +145,24 @@ final class GeminiFallbackMonitorTests: XCTestCase {
         XCTAssertEqual(logged, ["gemini: signInWindowFailed"])
     }
 
+    func testDisablingWhileSignInWaitsForAReadPublishesNothingMore() async {
+        let gate = AsyncStream<Void>.makeStream()
+        primary.onRead = { for await _ in gate.stream { return } }
+        let reading = Task { await monitor.setEnabled(true) }
+        while primary.textReads == 0 { await Task.yield() }
+        var opened = false
+        session.onSignIn = { opened = true }
+        let signIn = Task { await monitor.signIn() }
+        while !opened { await Task.yield() }
+        for _ in 0..<20 { await Task.yield() } // now waiting for the read to finish
+        await monitor.setEnabled(false)
+        gate.continuation.yield()
+        await signIn.value
+        await reading.value
+        XCTAssertEqual(text, "オフ")
+        XCTAssertEqual(primary.textReads, 1)
+    }
+
     func testDisablingAndStoppingShutTheFallbackDown() async {
         await monitor.setEnabled(true)
         await monitor.setEnabled(false)

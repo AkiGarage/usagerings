@@ -457,7 +457,7 @@ final class GeminiAppUsageMonitor {
     func stop() {
         generation += 1
         readTask?.cancel()
-        bridge.shutdown()
+        bridge.shutdownForTermination() // only the app quitting stops the monitor
         timer?.cancel(); timer = nil
         if let o = retryObserver { NotificationCenter.default.removeObserver(o); retryObserver = nil }
         if let o = signInObserver { NotificationCenter.default.removeObserver(o); signInObserver = nil }
@@ -493,6 +493,7 @@ final class GeminiAppUsageMonitor {
             return
         }
         while inFlight { try? await Task.sleep(for: .milliseconds(200)) }
+        guard gen == generation else { return } // stopped, disabled or asleep while waiting
         lastReadUptime = nil
         state.lastRead = nil
         setHalted(false)
