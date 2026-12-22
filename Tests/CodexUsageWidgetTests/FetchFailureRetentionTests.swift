@@ -40,7 +40,9 @@ final class FetchFailureRetentionTests: XCTestCase {
         XCTAssertEqual(failing.failureReason, .providerError)
         XCTAssertTrue(failing.windows.isEmpty)
 
-        let result = retained(failed, previous: stamped, at: now.addingTimeInterval(5))
+        let graced = retained(failed, previous: stamped, at: now.addingTimeInterval(5))
+        XCTAssertFalse(graced.sections.first { $0.provider == .zai }!.isStale)
+        let result = retained(failed, previous: stamped, at: now.addingTimeInterval(MultiUsageStore.staleGrace + 1))
         let zai = result.sections.first { $0.provider == .zai }!
         XCTAssertEqual(zai.windows.map(\.leftPercent), [90])
         XCTAssertTrue(zai.isStale)
@@ -67,7 +69,9 @@ final class FetchFailureRetentionTests: XCTestCase {
             let failed = await service(zaiRunner(stdout: payload))
                 .fetchAll(now: now.addingTimeInterval(5), timeZone: utc, calendar: utcCalendar)
             XCTAssertEqual(failed.sections.first { $0.provider == .zai }?.failureReason, .providerError, payload)
-            let result = retained(failed, previous: stamped, at: now.addingTimeInterval(5))
+            let graced = retained(failed, previous: stamped, at: now.addingTimeInterval(5))
+            XCTAssertFalse(graced.sections.first { $0.provider == .zai }!.isStale, payload)
+            let result = retained(failed, previous: stamped, at: now.addingTimeInterval(MultiUsageStore.staleGrace + 1))
             let zai = result.sections.first { $0.provider == .zai }!
             XCTAssertEqual(zai.windows.map(\.leftPercent), [90], payload)
             XCTAssertTrue(zai.isStale, payload)
@@ -93,7 +97,9 @@ final class FetchFailureRetentionTests: XCTestCase {
         XCTAssertEqual(failing.failureText, "Some accounts unavailable")
         XCTAssertEqual(failing.accounts[1].failureReason, .providerError)
 
-        let result = retained(partial, previous: stamped, at: now.addingTimeInterval(5))
+        let graced = retained(partial, previous: stamped, at: now.addingTimeInterval(5))
+        XCTAssertEqual(graced.sections.first { $0.provider == .codex }!.accounts.map(\.isStale), [false, false])
+        let result = retained(partial, previous: stamped, at: now.addingTimeInterval(MultiUsageStore.staleGrace + 1))
         let codex = result.sections.first { $0.provider == .codex }!
         XCTAssertEqual(codex.windows.filter { $0.accountIndex == 0 }.map(\.leftPercent), [80])
         XCTAssertEqual(codex.windows.filter { $0.accountIndex == 1 }.map(\.leftPercent), [40])

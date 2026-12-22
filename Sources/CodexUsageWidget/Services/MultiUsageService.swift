@@ -49,11 +49,12 @@ struct MultiUsageService: Sendable {
         claudeAccounts: [ClaudeCLIAccount]? = nil,
         timeZone: TimeZone = .current,
         calendar: Calendar = .current,
+        only: Set<ProviderID>? = nil,
         onProvider: (@MainActor @Sendable (MultiUsageSnapshot, ProviderID) -> Void)? = nil
     ) async -> MultiUsageSnapshot {
         let cliAccounts = disabled.contains(.claude) ? [] : (claudeAccounts ?? ClaudeCLIAccountSettings.load())
         return await withTaskGroup(of: ProviderResult.self) { group in
-            for provider in ProviderID.allCases where provider != .gemini {
+            for provider in ProviderID.allCases where provider != .gemini && only?.contains(provider) != false {
                 if provider == .claude && disabled.contains(.claude) { continue }
                 group.addTask {
                     switch provider {
@@ -86,7 +87,7 @@ struct MultiUsageService: Sendable {
                 }
             }
             let ordered = MultiUsageSnapshot.ordered(sections)
-            Self.writeWindowDump(ordered)
+            if only == nil { Self.writeWindowDump(ordered) }
             return MultiUsageSnapshot(sections: ordered, codexSnapshot: codex, updatedAt: now)
         }
     }

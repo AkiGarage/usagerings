@@ -88,6 +88,19 @@ final class MultiUsageStore: ObservableObject {
     var claudeProfileMasks: () -> [String: String] = { ClaudeAccountChoice.localProfileMasks() }
 
     static let refreshInterval: TimeInterval = 60
+    /// A value kept after a transient failure is dimmed only once it is older than this.
+    static let staleGrace: TimeInterval = 5 * 60
+    /// Sync sends one record, so it waits until all of these have answered.
+    private static let cloudFetched: Set<ProviderID> = [.codex, .claude, .grok]
+
+    /// One provider's fetch in progress; `round` groups the fetches launched together.
+    private struct Flight {
+        let round: UInt
+        let generation: UInt
+        let claudeAccounts: [ClaudeCLIAccount]
+        let startedAt: Date
+        var started = false
+    }
 
     private enum DataSource {
         case live(service: MultiUsageService, publisher: UsageSnapshotPublisher?)
@@ -107,8 +120,20 @@ final class MultiUsageStore: ObservableObject {
     private var expiryTask: Task<Void, Never>?
     private var resetTask: Task<Void, Never>?
     private var resetAttempts: [ResetKey: ResetRefreshPlanner.Attempts] = [:]
-    private var inFlightSkipped: Set<ProviderID> = []
-    private var queuedFullRefresh = false
+    private var lastSkipped: Set<ProviderID> = []
+    private var flights: [ProviderID: Flight] = [:]
+    /// Forced requests for a provider whose fetch had already begun.
+    private var queued: Set<ProviderID> = []
+    private var round: UInt = 0
+    private var breaker = ProviderCircuitBreaker()
+    private var cloudSections: [ProviderID: ProviderSection] = [:]
+    private var networkMonitor: NetworkRecoveryMonitoring?
+    private var recoveryTask: Task<Void, Never>?
+    /// Injected for tests.
+    var breakerClock: () -> Date = { Date() }
+    /// Judges the age of retained values; observation times always come from the fetch.
+    var clock: () -> Date = { Date() }
+    var recoveryDelay: TimeInterval = 0.75
     private var stopGeneration: UInt = 0
     private var resetSchedulingEnabled = false
     private var wakeObservers: [NSObjectProtocol] = []
@@ -119,8 +144,10 @@ final class MultiUsageStore: ObservableObject {
     private(set) var geminiMonitor: GeminiAppUsageMonitor?
 
     init(service: MultiUsageService = MultiUsageService(), snapshotURLs: [URL]? = nil,
-         preferences: PanelPreferences? = nil, cloudTransport: CloudSnapshotTransport = CloudKitSnapshotTransport()) {
+         preferences: PanelPreferences? = nil, cloudTransport: CloudSnapshotTransport = CloudKitSnapshotTransport(),
+         networkMonitor: NetworkRecoveryMonitoring? = nil) {
         self.preferences = preferences
+        self.networkMonitor = networkMonitor
         if let preferences {
             cloudSender = CloudSnapshotSender(defaults: preferences.defaults, transport: cloudTransport, enabled: preferences.cloudSyncEnabled)
         }
@@ -168,10 +195,33 @@ final class MultiUsageStore: ObservableObject {
             while !Task.isCancelled {
                 try? await Task.sleep(for: .seconds(Self.refreshInterval), tolerance: .seconds(5))
                 guard !Task.isCancelled else { return }
-                self?.refresh()
+                self?.refreshDue()
             }
         }
         observeWakeAndClock()
+        observeNetwork()
+    }
+
+    private func observeNetwork() {
+        guard case .live = dataSource else { return }
+        if networkMonitor == nil, NSClassFromString("XCTestCase") == nil { networkMonitor = NetworkRecoveryMonitor() }
+        networkMonitor?.start { [weak self] in
+            Task { @MainActor in self?.scheduleRecoveryRefresh() }
+        }
+    }
+
+    /// Wake and network signals arrive in bursts: one refresh follows the last of them.
+    func scheduleRecoveryRefresh() {
+        guard refreshTask != nil else { return }
+        recoveryTask?.cancel()
+        let delay = recoveryDelay
+        recoveryTask = Task { @MainActor [weak self] in
+            try? await Task.sleep(for: .seconds(delay))
+            guard !Task.isCancelled, let self else { return }
+            self.recoveryTask = nil
+            self.geminiMonitor?.handleWakeOrResume()
+            self.refresh()
+        }
     }
 
     /// Connect instant UI updates when background Claude CLI probes complete, and poll local
@@ -224,11 +274,15 @@ final class MultiUsageStore: ObservableObject {
               let merged = withLatestClaude(in: raw, accounts: accounts, now: now, updatedAt: now) else { return }
         preferences?.reconcileAccounts(in: merged)
         preferences?.reconcileProviders(in: merged)
-        var displaySnapshot = Self.retainingStaleValues(in: merged, previous: raw, now: now)
+        var displaySnapshot = Self.retainingStaleValues(in: merged, previous: raw, now: clock())
         displaySnapshot = Self.withGemini(raw.sections.first { $0.provider == .gemini }, in: displaySnapshot)
         rawSnapshot = displaySnapshot
         updateClaudeChoice(from: merged, now: now)
         self.snapshot = visible(displaySnapshot)
+        // The cached section may be a retained value whose grace period still has to run out.
+        expiryTask?.cancel()
+        expiryTask = nil
+        scheduleExpiry()
         if let preferences {
             widgetFeed.offer(merged, preferences: preferences, targets: [.claude], partial: true)
         }
@@ -237,6 +291,12 @@ final class MultiUsageStore: ObservableObject {
     /// Sleep/wake and clock changes invalidate sleeping timers: re-plan from wall time.
     private func observeWakeAndClock() {
         guard wakeObservers.isEmpty else { return }
+        let woke: @Sendable (Notification) -> Void = { [weak self] _ in
+            Task { @MainActor in
+                self?.scheduleResetRefresh()
+                self?.scheduleRecoveryRefresh()
+            }
+        }
         let replan: @Sendable (Notification) -> Void = { [weak self] _ in
             Task { @MainActor in
                 self?.scheduleResetRefresh()
@@ -244,7 +304,7 @@ final class MultiUsageStore: ObservableObject {
             }
         }
         wakeObservers = [
-            NSWorkspace.shared.notificationCenter.addObserver(forName: NSWorkspace.didWakeNotification, object: nil, queue: .main, using: replan),
+            NSWorkspace.shared.notificationCenter.addObserver(forName: NSWorkspace.didWakeNotification, object: nil, queue: .main, using: woke),
             NotificationCenter.default.addObserver(forName: .NSSystemClockDidChange, object: nil, queue: .main, using: replan),
         ]
     }
@@ -279,8 +339,12 @@ final class MultiUsageStore: ObservableObject {
             self.refreshActivity = nil
         }
         stopGeneration &+= 1
-        queuedFullRefresh = false
-        // Keep the in-flight slot occupied until its CLI fetch actually finishes.
+        queued = []
+        cloudSections = [:]
+        networkMonitor?.stop()
+        recoveryTask?.cancel()
+        recoveryTask = nil
+        // Keep each in-flight slot occupied until its CLI fetch actually finishes.
         geminiMonitor?.stop()
         widgetFeed.cancelGeminiExpiry()
         if case let .live(service, _) = dataSource { service.claudeUsage?.setOnChange(nil) }
@@ -303,77 +367,144 @@ final class MultiUsageStore: ObservableObject {
     }
 
     /// One targeted refresh just after the earliest announced reset (no tighter global polling).
-    /// A reset that comes due while a fetch is in flight is not consumed: its attempt is
-    /// recorded only when a refresh actually starts, so apply() re-plans it at once
+    /// A reset that comes due while its provider is being fetched is not consumed: its attempt
+    /// is recorded only when a refresh actually starts, so apply() re-plans it at once
     /// unless that in-flight result already settled it.
     func scheduleResetRefresh() {
         resetTask?.cancel()
         resetTask = nil
         guard resetSchedulingEnabled, case .live = dataSource,
-              let fire = ResetRefreshPlanner.next(attempts: resetAttempts, now: resetClock()) else { return }
+              let fire = ResetRefreshPlanner.next(attempts: idleResetAttempts, now: resetClock()) else { return }
         resetTask = Task { @MainActor [weak self] in
             let delay = max(0, fire.timeIntervalSince(self?.resetClock() ?? fire))
             try? await Task.sleep(for: .seconds(delay), tolerance: .milliseconds(500))
             guard !Task.isCancelled, let self else { return }
             self.resetTask = nil
-            guard !self.isRefreshing else { return } // queued: apply() re-plans
             let now = self.resetClock()
-            let due = ResetRefreshPlanner.due(attempts: self.resetAttempts, now: now)
+            let due = ResetRefreshPlanner.due(attempts: self.idleResetAttempts, now: now)
             guard !due.isEmpty else { self.scheduleResetRefresh(); return }
             self.resetAttempts = ResetRefreshPlanner.recordFire(due, attempts: self.resetAttempts, now: now)
-            self.refresh(only: Set(due.map(\.provider)))
+            self.launch(Set(due.map(\.provider)), force: true)
+            self.scheduleResetRefresh()
         }
     }
 
-    /// `only`: fetch just these providers and keep every other section as it is,
-    /// so a reset of one service costs no request to the others (Antigravity included).
+    private var idleResetAttempts: [ResetKey: ResetRefreshPlanner.Attempts] {
+        resetAttempts.filter { flights[$0.key.provider] == nil }
+    }
+
+    /// A manual or settings-driven refresh: every enabled provider, isolated ones included.
+    /// `only`: an ad-hoc request for just these providers, dropped while anything is in flight
+    /// (the reset planner launches its own targets and does not use it).
     func refresh(only targets: Set<ProviderID>? = nil) {
-        guard !isRefreshing else {
-            if targets == nil { queuedFullRefresh = true }
-            return
-        }
+        if targets != nil, !flights.isEmpty { return }
+        launch(targets ?? Set(ProviderID.allCases), force: true)
+    }
+
+    /// The periodic refresh: providers that are isolated after repeated failures wait their turn.
+    func refreshDue() {
+        launch(Set(ProviderID.allCases), force: false)
+    }
+
+    /// Starts every requested provider that is not already being fetched, so a slow one never
+    /// holds back the others, and no provider is ever fetched twice at once.
+    private func launch(_ requested: Set<ProviderID>, force: Bool) {
         switch dataSource {
         case let .demo(demoSnapshot):
             snapshot = demoSnapshot
             errorMessage = nil
-            isRefreshing = false
-            return
         case let .live(service, _):
-            isRefreshing = true
             var skip = preferences?.providersToSkip() ?? []
             if preferences?.cloudSyncEnabled == true, preferences?.cloudSyncStopping == false {
                 // iPhone sync needs Codex, Claude and Grok even when hidden on the Mac.
-                skip.subtract([.codex, .claude, .grok])
+                skip.subtract(Self.cloudFetched)
             }
-            let others = targets.map { Set(ProviderID.allCases).subtracting($0) } ?? []
-            inFlightSkipped = skip
-            let disabled = skip.union(others)
-            let fetchedTargets = Set(ProviderID.allCases).subtracting(disabled)
-            let cloudDataComplete = disabled.isDisjoint(with: [.codex, .claude, .grok])
+            lastSkipped = skip
+            forgetHidden(skip)
             // Profile notices and CLI windows must use the same slot order throughout this fetch.
-            let claudeAccounts = disabled.contains(.claude) ? [] : configuredClaudeAccounts
+            let claudeAccounts = skip.contains(.claude) ? [] : configuredClaudeAccounts
+            let startedAt = breakerClock()
+            round &+= 1
+            var starting: Set<ProviderID> = []
+            for provider in requested.subtracting(skip) where provider != .gemini {
+                if let flight = flights[provider] {
+                    // A fetch that has not begun yet, for this same request, already answers it.
+                    let answers = !flight.started && flight.generation == stopGeneration
+                        && (provider != .claude || flight.claudeAccounts == claudeAccounts)
+                    if force && !answers { queued.insert(provider) }
+                    continue
+                }
+                // The Claude CLI reading is a local cache with its own retry schedule.
+                let cached = provider == .claude && service.claudeUsage != nil
+                guard force || cached || breaker.allows(provider, at: startedAt) else { continue }
+                flights[provider] = Flight(round: round, generation: stopGeneration,
+                                           claudeAccounts: claudeAccounts, startedAt: startedAt)
+                starting.insert(provider)
+            }
+            if let preferences, starting.isDisjoint(with: WidgetFeed.providers),
+               !preferences.disabledProviders.isDisjoint(with: WidgetFeed.providers) {
+                widgetFeed.offer(MultiUsageSnapshot(sections: [], codexSnapshot: nil, updatedAt: Date()),
+                                 preferences: preferences, targets: preferences.disabledProviders, partial: true)
+            }
+            guard !starting.isEmpty else { return }
             // An early result must not overwrite saved Claude rows before the first CLI result.
-            if service.claudeUsage != nil, !disabled.contains(.claude), preferences?.disabledProviders.contains(.claude) == false,
+            if service.claudeUsage != nil, starting.contains(.claude), preferences?.disabledProviders.contains(.claude) == false,
                rawSnapshot?.sections.contains(where: { $0.provider == .claude }) != true {
                 let pending = MultiUsageSnapshot(sections: [MultiUsageService.claudePendingSection], codexSnapshot: nil, updatedAt: Date())
                 _ = widgetFeed.update(pending, targets: [.claude], partial: true)
             }
-            let generation = stopGeneration
+            isRefreshing = true
+            let launched = starting
             Task {
-                let snapshot = await service.fetchAll(disabled: disabled, claudeAccounts: claudeAccounts) { part, provider in
-                    guard generation == self.stopGeneration else { return }
-                    self.apply(part, targets: [provider], partial: true, claudeAccounts: claudeAccounts, interim: true)
+                for provider in launched { self.flights[provider]?.started = true }
+                _ = await service.fetchAll(disabled: skip, claudeAccounts: claudeAccounts, only: launched) { part, provider in
+                    self.finish(part, provider: provider)
                 }
-                guard generation == self.stopGeneration else {
-                    // Only a full request made after stop() may restart the store.
-                    self.isRefreshing = false
-                    self.refreshIfQueued()
-                    return
-                }
-                self.apply(snapshot, targets: fetchedTargets, partial: targets != nil,
-                           cloudDataComplete: cloudDataComplete, claudeAccounts: claudeAccounts)
             }
         }
+    }
+
+    /// A hidden provider keeps nothing: it starts over when it is shown again.
+    private func forgetHidden(_ skip: Set<ProviderID>) {
+        for provider in skip { cloudSections[provider] = nil }
+        guard let raw = rawSnapshot, let preferences else { return }
+        let hidden = skip.intersection(preferences.disabledProviders).subtracting([.gemini])
+        guard raw.sections.contains(where: { hidden.contains($0.provider) }) else { return }
+        rawSnapshot = MultiUsageSnapshot(sections: raw.sections.filter { !hidden.contains($0.provider) },
+                                         codexSnapshot: raw.codexSnapshot, updatedAt: raw.updatedAt,
+                                         hiddenProviders: raw.hiddenProviders)
+    }
+
+    private func finish(_ part: MultiUsageSnapshot, provider: ProviderID) {
+        guard let flight = flights.removeValue(forKey: provider) else { return }
+        let syncing = preferences?.cloudSyncEnabled == true && preferences?.cloudSyncStopping == false
+        let hidden = preferences?.disabledProviders.contains(provider) == true
+            && !(syncing && Self.cloudFetched.contains(provider))
+        // A result from before stop(), or for a provider hidden meanwhile, is dropped.
+        if flight.generation == stopGeneration, !hidden {
+            if let section = part.sections.first(where: { $0.provider == provider }),
+               let outcome = Self.outcome(of: section) {
+                breaker.record(provider, outcome, at: flight.startedAt)
+            }
+            let roundPending = flights.contains { Self.cloudFetched.contains($0.key) && $0.value.round == flight.round }
+            apply(part, targets: [provider], partial: true, cloudDataComplete: !roundPending,
+                  claudeAccounts: flight.claudeAccounts)
+        }
+        // Only a request made after stop() is still queued, so it may restart the store.
+        if queued.remove(provider) != nil { launch([provider], force: true) }
+        isRefreshing = !flights.isEmpty
+    }
+
+    static func outcome(of section: ProviderSection) -> ProviderCircuitBreaker.Outcome? {
+        if section.claudePending { return nil }
+        let empty = section.windows.isEmpty && section.stats.isEmpty
+        if section.failureReason == .logout
+            || (empty && !section.accounts.isEmpty && section.accounts.allSatisfy { $0.failureReason == .logout }) {
+            return .logout
+        }
+        if section.failureReason != nil { return .failure }
+        if empty, section.failureText != nil || section.accounts.contains(where: { $0.failureText != nil }) { return .failure }
+        return .success
     }
 
     func showOpacityHUD(percent: Int) {
@@ -389,62 +520,75 @@ final class MultiUsageStore: ObservableObject {
         }
     }
 
+    /// Takes a result for `targets`; with `partial`, every other section stays as it is.
     func apply(_ fetched: MultiUsageSnapshot, targets: Set<ProviderID>, partial: Bool = false,
-               cloudDataComplete: Bool = true, claudeAccounts: [ClaudeCLIAccount]? = nil, interim: Bool = false) {
+               cloudDataComplete: Bool = true, claudeAccounts: [ClaudeCLIAccount]? = nil) {
         // The CLI may have finished while fetchAll was awaiting other providers.
-        var snapshot = fetched
+        var batch = fetched
         if targets.contains(.claude) {
-            snapshot = withLatestClaude(in: fetched, accounts: claudeAccounts, now: Date(), updatedAt: fetched.updatedAt) ?? fetched
+            batch = withLatestClaude(in: fetched, accounts: claudeAccounts, now: Date(), updatedAt: fetched.updatedAt) ?? fetched
         }
-        // Resolve legacy account choices before publishing the first visible result.
-        if interim { preferences?.reconcileAccounts(in: snapshot) }
+        var snapshot = batch
         if partial, let previous = rawSnapshot {
             // Untouched providers keep their current sections and Codex snapshot.
             let sections = previous.sections.filter { !targets.contains($0.provider) }
-                + snapshot.sections.filter { targets.contains($0.provider) }
+                + batch.sections.filter { targets.contains($0.provider) }
             snapshot = MultiUsageSnapshot(sections: MultiUsageSnapshot.ordered(sections),
-                                          codexSnapshot: targets.contains(.codex) ? fetched.codexSnapshot : previous.codexSnapshot,
-                                          updatedAt: fetched.updatedAt, hiddenProviders: previous.hiddenProviders)
+                                          codexSnapshot: targets.contains(.codex) ? batch.codexSnapshot : previous.codexSnapshot,
+                                          updatedAt: max(previous.updatedAt, batch.updatedAt),
+                                          hiddenProviders: previous.hiddenProviders)
         }
         snapshot = Self.withGemini(geminiMonitor?.section ?? rawSnapshot?.sections.first { $0.provider == .gemini }, in: snapshot)
-        if !interim { preferences?.reconcileAccounts(in: snapshot) }
+        preferences?.reconcileAccounts(in: snapshot)
         preferences?.reconcileProviders(in: snapshot)
-        var displaySnapshot = Self.retainingStaleValues(in: snapshot, previous: rawSnapshot, now: Date())
+        // Only fetched sections are aged against their predecessor, with their own fetch time.
+        let retained = Self.retainingStaleValues(
+            in: MultiUsageSnapshot(sections: snapshot.sections.filter { targets.contains($0.provider) },
+                                   codexSnapshot: nil, updatedAt: batch.updatedAt),
+            previous: rawSnapshot, now: clock())
+        var displaySnapshot = MultiUsageSnapshot(
+            sections: MultiUsageSnapshot.ordered(snapshot.sections.filter { !targets.contains($0.provider) } + retained.sections),
+            codexSnapshot: snapshot.codexSnapshot, updatedAt: snapshot.updatedAt, hiddenProviders: snapshot.hiddenProviders)
         // Gemini keeps its own observation times and stale marking.
         displaySnapshot = Self.withGemini(snapshot.sections.first { $0.provider == .gemini }, in: displaySnapshot)
         rawSnapshot = displaySnapshot
-        if !interim, targets.contains(.claude) { updateClaudeChoice(from: snapshot, now: Date()) }
+        if targets.contains(.claude) { updateClaudeChoice(from: snapshot, now: Date()) }
         let next = visible(displaySnapshot)
         if next != self.snapshot { self.snapshot = next }
-        if let preferences, !interim || !targets.isDisjoint(with: WidgetFeed.providers) {
+        if let preferences, !targets.isDisjoint(with: WidgetFeed.providers) {
             let enabled = targets.subtracting(preferences.disabledProviders)
-            let feedSnapshot = MultiUsageSnapshot(sections: snapshot.sections.filter { enabled.contains($0.provider) },
-                                                  codexSnapshot: nil, updatedAt: snapshot.updatedAt)
+            let feedSnapshot = MultiUsageSnapshot(sections: batch.sections.filter { enabled.contains($0.provider) },
+                                                  codexSnapshot: nil, updatedAt: batch.updatedAt)
             widgetFeed.offer(feedSnapshot, preferences: preferences, targets: targets.union(preferences.disabledProviders), partial: partial)
         }
-        // Keep the refresh slot and queued requests until the complete batch is available.
-        if interim { return }
-        if preferences?.cloudSyncEnabled == true, preferences?.cloudSyncStopping == false {
+        for section in batch.sections where targets.contains(section.provider) && Self.cloudFetched.contains(section.provider) {
+            cloudSections[section.provider] = section
+        }
+        if cloudDataComplete, preferences?.cloudSyncEnabled == true, preferences?.cloudSyncStopping == false,
+           Self.cloudFetched.isSubset(of: cloudSections.keys) {
             // The sender gets the fresh observation (not retained stale values).
-            if cloudDataComplete { cloudSender?.offer(snapshot) } else if !partial { refresh() }
+            let gemini = snapshot.sections.filter { $0.provider == .gemini }
+            cloudSender?.offer(MultiUsageSnapshot(sections: MultiUsageSnapshot.ordered(Array(cloudSections.values) + gemini),
+                                                  codexSnapshot: nil, updatedAt: batch.updatedAt))
         }
         expiryTask?.cancel()
         expiryTask = nil
         scheduleExpiry()
-        if targets.contains(.codex), let codexSnapshot = snapshot.codexSnapshot {
+        writeWindowDump(snapshot.sections.filter { $0.provider != .gemini })
+        if targets.contains(.codex), let codexSnapshot = batch.codexSnapshot {
             publish(codexSnapshot)
         }
         resetAttempts = ResetRefreshPlanner.track(resetAttempts, sections: snapshot.sections, fetched: targets,
-                                                  skipped: inFlightSkipped.union([.gemini]), now: resetClock())
+                                                  skipped: lastSkipped.subtracting(targets).union([.gemini]), now: resetClock())
         scheduleResetRefresh()
-        isRefreshing = false
-        refreshIfQueued()
     }
 
-    private func refreshIfQueued() {
-        guard queuedFullRefresh else { return }
-        queuedFullRefresh = false
-        refresh()
+    /// Each fetch covers one provider, so the dump of every panel window is written here.
+    private func writeWindowDump(_ sections: [ProviderSection]) {
+        guard Bundle.main.bundleIdentifier != nil, NSClassFromString("XCTestCase") == nil,
+              let url = PrivateTempPaths.file("codex-usage-widget-panel-windows.json"),
+              let data = MultiUsageService.windowDumpData(sections) else { return }
+        PrivateTempPaths.writePrivately(data, to: url)
     }
 
     /// Keep display data only; decisions and the published Codex snapshot use the fresh result.
@@ -459,16 +603,25 @@ final class MultiUsageStore: ObservableObject {
                 if window.observedAt == nil { window.observedAt = fresh.updatedAt }
                 return window
             }
-            guard let old = previous?.sections.first(where: { $0.provider == section.provider }) else { return result }
+            guard let old = previous?.sections.first(where: { $0.provider == section.provider }) else {
+                return gradingRetained(result, now: now)
+            }
             if section.windows.isEmpty, section.accounts.isEmpty, section.failureReason?.isTransient == true {
                 result.windows = old.windows.filter { $0.isRetainable(at: now) }
                 if !result.windows.isEmpty {
-                    result.accounts = old.accounts
-                    result.isStale = true
+                    let reason = staleFailureText(section.failureText)
+                    result.failureText = reason
+                    result.accounts = old.displayAccounts.map {
+                        var account = $0
+                        account.failureText = reason
+                        account.failureReason = nil
+                        account.isStale = false
+                        return account
+                    }
                 }
-                return result
+                return gradingRetained(result, now: now)
             }
-            guard section.allowsAccountWindowFallback else { return result }
+            guard section.allowsAccountWindowFallback else { return gradingRetained(result, now: now) }
             for i in result.accounts.indices {
                 let account = result.accounts[i]
                 guard account.failureReason?.isTransient == true, let id = account.id,
@@ -480,48 +633,72 @@ final class MultiUsageStore: ObservableObject {
                     return window
                 }
                 result.windows += retained
-                result.accounts[i].isStale = !retained.isEmpty
+                if !retained.isEmpty { result.accounts[i].failureText = staleFailureText(account.failureText) }
             }
-            return result
+            return gradingRetained(result, now: now)
         }
         return MultiUsageSnapshot(sections: sections, codexSnapshot: fresh.codexSnapshot,
                                   updatedAt: fresh.updatedAt, hiddenProviders: fresh.hiddenProviders)
     }
 
+    /// A value kept through a transient failure, for the whole section or one account,
+    /// counts as stale only once its oldest reading is past the grace period.
+    private static func gradingRetained(_ section: ProviderSection, now: Date) -> ProviderSection {
+        func aged(_ windows: [UsageLimit]) -> Bool {
+            windows.contains { $0.observedAt.map { now.timeIntervalSince($0) > staleGrace } ?? true }
+        }
+        var result = section
+        if section.failureReason?.isTransient == true, !section.windows.isEmpty {
+            result.isStale = aged(section.windows)
+        }
+        for i in result.accounts.indices where result.accounts[i].failureReason?.isTransient == true {
+            let own = section.windows.filter { ($0.accountIndex ?? 0) == result.accounts[i].index }
+            if !own.isEmpty { result.accounts[i].isStale = aged(own) }
+        }
+        return result
+    }
+
+    /// A window that is not from the latest successful fetch of its section or account.
+    private static func isRetained(_ window: UsageLimit, in section: ProviderSection) -> Bool {
+        let account = section.accounts.first { $0.index == (window.accountIndex ?? 0) }
+        if section.isStale || account?.isStale == true { return true }
+        return section.provider != .gemini
+            && (section.failureReason?.isTransient == true || account?.failureReason?.isTransient == true)
+    }
+
     private func scheduleExpiry() {
         guard let rawSnapshot else { return }
-        let now = Date()
-        let staleDeadlines = rawSnapshot.sections.flatMap { section in
-            section.windows.compactMap { window -> Date? in
-                let stale = section.isStale || (section.accounts.first { $0.index == (window.accountIndex ?? 0) }?.isStale ?? false)
-                guard stale, let observed = window.observedAt else { return nil }
-                return min(observed.addingTimeInterval(UsageLimit.staleMaxAge), window.resetAt ?? .distantFuture)
+        let now = clock()
+        let retainedDeadlines = rawSnapshot.sections.flatMap { section in
+            section.windows.flatMap { window -> [Date] in
+                guard Self.isRetained(window, in: section), let observed = window.observedAt else { return [] }
+                let expiry = min(observed.addingTimeInterval(UsageLimit.staleMaxAge), window.resetAt ?? .distantFuture)
+                let dims = observed.addingTimeInterval(Self.staleGrace)
+                return section.provider != .gemini && dims > now ? [expiry, dims] : [expiry]
             }
         }
         let blockDeadlines = rawSnapshot.sections.flatMap { $0.claudeProfileBlocks.values }
             .filter { $0.isActive(at: now) }.map(\.resetAt)
-        guard let deadline = (staleDeadlines + blockDeadlines).min() else { return }
+        guard let deadline = (retainedDeadlines + blockDeadlines).min() else { return }
         expiryTask = Task { @MainActor [weak self] in
-            try? await Task.sleep(for: .seconds(max(0, deadline.timeIntervalSinceNow + 0.01)))
+            let delay = deadline.timeIntervalSince(self?.clock() ?? deadline)
+            try? await Task.sleep(for: .seconds(max(0, delay + 0.01)))
             guard !Task.isCancelled, let self, let current = self.rawSnapshot else { return }
-            let now = Date()
+            let now = self.clock()
             let blockExpired = current.sections.flatMap { $0.claudeProfileBlocks.values }
                 .contains { !$0.isActive(at: now) }
             let sections = current.sections.map { section -> ProviderSection in
-                var section = section
-                section.claudeProfileBlocks = section.claudeProfileBlocks.filter { $0.value.isActive(at: now) }
-                section.windows.removeAll { window in
-                    let stale = section.isStale || (section.accounts.first { $0.index == (window.accountIndex ?? 0) }?.isStale ?? false)
-                    return stale && !window.isRetainable(at: now)
-                }
-                return section
+                var result = section
+                result.claudeProfileBlocks = section.claudeProfileBlocks.filter { $0.value.isActive(at: now) }
+                result.windows.removeAll { Self.isRetained($0, in: section) && !$0.isRetainable(at: now) }
+                return section.provider == .gemini ? result : Self.gradingRetained(result, now: now)
             }
             let expired = MultiUsageSnapshot(sections: sections, codexSnapshot: current.codexSnapshot,
                                               updatedAt: current.updatedAt, hiddenProviders: current.hiddenProviders)
             self.rawSnapshot = expired
             self.snapshot = self.visible(expired)
             self.scheduleExpiry()
-            if blockExpired { self.refresh() }
+            if blockExpired { self.refreshDue() }
         }
     }
 

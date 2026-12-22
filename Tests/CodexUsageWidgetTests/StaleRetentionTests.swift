@@ -38,7 +38,9 @@ final class StaleRetentionTests: XCTestCase {
         let initial = snapshot(providers.map { ProviderSection(provider: $0, windows: [limit(0)], stats: [], failureText: nil) }, at: now)
         let stamped = MultiUsageStore.retainingStaleValues(in: initial, previous: nil, now: now)
         let transient = providers.map { ProviderSection(provider: $0, windows: [], stats: [], failureText: "transport error", failureReason: .transport) }
-        let retained = retain(transient, previous: stamped, at: now.addingTimeInterval(1))
+        let graced = retain(transient, previous: stamped, at: now.addingTimeInterval(1))
+        XCTAssertTrue(graced.sections.allSatisfy { !$0.isStale && $0.windows.count == 1 })
+        let retained = retain(transient, previous: stamped, at: now.addingTimeInterval(MultiUsageStore.staleGrace + 1))
         XCTAssertTrue(retained.sections.allSatisfy { $0.isStale && $0.windows.count == 1 })
         for message in ["noQuota", "rejected key", "unverified peer", "missing project", "not installed", "parse fail", "logout"] {
             let failure = providers.map { ProviderSection(provider: $0, windows: [], stats: [], failureText: message, failureReason: message == "logout" ? .logout : .other) }
@@ -83,7 +85,10 @@ final class StaleRetentionTests: XCTestCase {
         let stamped = MultiUsageStore.retainingStaleValues(in: snapshot([initial], at: now), previous: nil, now: now)
         let updated = ProviderSection(provider: .claude, windows: [limit(0)], stats: [], failureText: "Some accounts unavailable",
             accounts: [ProviderAccount(index: 0, id: idB), ProviderAccount(index: 1, failureText: "network error", id: idA, failureReason: .transport)])
-        let result = retain([updated], previous: stamped, at: now.addingTimeInterval(1))
+        let graced = retain([updated], previous: stamped, at: now.addingTimeInterval(1))
+        XCTAssertEqual(graced.sections[0].windows.map(\.accountIndex), [0, 1])
+        XCTAssertEqual(graced.sections[0].accounts.map(\.isStale), [false, false])
+        let result = retain([updated], previous: stamped, at: now.addingTimeInterval(MultiUsageStore.staleGrace + 1))
         XCTAssertEqual(result.sections[0].windows.map(\.accountIndex), [0, 1])
         XCTAssertEqual(result.sections[0].accounts.map(\.isStale), [false, true])
         let bars = CollapsedUsageBar.bars(for: result).filter { $0.provider == .claude }
