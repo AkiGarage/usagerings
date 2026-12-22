@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- Keep reading the Gemini app quota with a headless Google Chrome on a dedicated profile when Aside is closed or disconnected. Choose **Gemini にサインイン…** once to enable it. Gemini read failures are now recorded in the fetch failure log.
 - Refresh the dashboard and widget CSV as each provider responds, and keep scheduled updates active while the Mac is awake.
 - Preserve the original observation time in the widget CSV during temporary failures, including Claude login check timeouts. Retained readings expire at reset or after five hours, whichever comes first.
 

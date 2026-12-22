@@ -44,9 +44,9 @@ Claude log profiles do not report a quota-account ID. Their **Claude logs A/B** 
 
 ## Gemini app quota
 
-Sign in to [Gemini](https://gemini.google.com/usage) yourself in the selected Aside browser profile, leave Aside running, and enable **Gemini の使用量を読む** in UsageRings. **Gemini · 5h** and **Gemini · Weekly** are separate from Antigravity. This optional feature requires the Aside CLI. There is no built-in profile: set `geminiAsideProfileID` to the ID of the Aside profile that is signed in to Gemini, as described in the [recovery guide](docs/gemini-usage-recovery.md). Until it is set, Gemini is not read.
+Sign in to [Gemini](https://gemini.google.com/usage) yourself in the selected Aside browser profile, leave Aside running, and enable **Gemini の使用量を読む** in UsageRings. **Gemini · 5h** and **Gemini · Weekly** are separate from Antigravity. This optional feature reads through the Aside CLI first, with a dedicated Google Chrome profile as a fallback. There is no built-in Aside profile: set `geminiAsideProfileID` to the ID of the Aside profile that is signed in to Gemini, as described in the [recovery guide](docs/gemini-usage-recovery.md). Without it, only the Chrome fallback can read Gemini.
 
-While your Mac is awake, UsageRings opens one temporary background tab through Aside and closes it after reading. It checks every five minutes, or every minute after Gemini app activity or a quota change. If Aside is closed, UsageRings waits. Use **Gemini の読み取りを再試行** after signing in or to retry a failed check.
+While your Mac is awake, UsageRings opens one temporary background tab through Aside and closes it after reading. It checks every five minutes, or every minute after Gemini app activity or a quota change. If Aside is closed or disconnected, UsageRings reads with a headless Google Chrome instead, once you have chosen **Gemini にサインイン…** in the menu, signed in yourself and closed that window. It never uses your everyday Chrome profile. Use **Gemini の読み取りを再試行** after signing in or to retry a failed check.
 
 ## Install from a release
 

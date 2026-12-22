@@ -373,12 +373,19 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         NotificationCenter.default.post(name: GeminiAppUsageMonitor.retryRequest, object: nil)
     }
 
+    @objc private func signInToGemini() {
+        NotificationCenter.default.post(name: GeminiAppUsageMonitor.signInRequest, object: nil)
+    }
+
     func makeTabMenu() -> NSMenu {
         let menu = NSMenu()
         let toggleTitle = panel?.isVisible == true ? "Hide Panel" : "Show Panel"
         menu.addItem(NSMenuItem(title: toggleTitle, action: #selector(togglePanel), keyEquivalent: ""))
         menu.addItem(NSMenuItem(title: "Refresh", action: #selector(refreshUsage), keyEquivalent: ""))
         if (persona as? MultiProviderPersona)?.geminiReadingEnabled == true {
+            let signIn = NSMenuItem(title: "Gemini にサインイン…", action: #selector(signInToGemini), keyEquivalent: "")
+            signIn.target = self
+            menu.addItem(signIn)
             let g = NSMenuItem(title: "Gemini の読み取りを再試行", action: #selector(retryGeminiReading), keyEquivalent: "")
             g.target = self
             menu.addItem(g)
