@@ -109,10 +109,10 @@ final class ResetRefreshStoreTests: XCTestCase {
         XCTAssertEqual(store.snapshot.sections.first { $0.provider == .zai }?.windows.first?.leftPercent, 100,
                        "A reset must refresh the display without waiting for the 60 s poll")
         XCTAssertEqual(counts["zai"], 2, "Initial fetch + one at the reset")
-        XCTAssertEqual(counts["kimi"], 2, "Initial fetch plus its one retry; not fetched for zai's reset")
+        XCTAssertEqual(counts["kimi"], 3, "Initial fetch plus its two retries; not fetched for zai's reset")
         try await Task.sleep(nanoseconds: 1_500_000_000)
         XCTAssertEqual(counts["zai"], 2, "No further checks once the new window is shown")
-        XCTAssertEqual(counts["kimi"], 2)
+        XCTAssertEqual(counts["kimi"], 3)
     }
 
     func testResetDuringInFlightFetchIsQueuedNotDropped() async throws {
@@ -125,7 +125,7 @@ final class ResetRefreshStoreTests: XCTestCase {
         try await waitForZai(store, 100)
         XCTAssertEqual(store.snapshot.sections.first { $0.provider == .zai }?.windows.first?.leftPercent, 100)
         XCTAssertEqual(counts["zai"], 2, "The queued reset runs right after the in-flight fetch")
-        XCTAssertEqual(counts["kimi"], 2)
+        XCTAssertEqual(counts["kimi"], 3)
     }
 }
 

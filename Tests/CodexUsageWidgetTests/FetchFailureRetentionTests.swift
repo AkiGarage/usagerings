@@ -240,7 +240,7 @@ final class FetchFailureRetentionTests: XCTestCase {
         XCTAssertFalse(redacted.contains("ABCDEFGHIJKLMNOPQRSTUVWX"))
     }
 
-    func testRunnerIsCalledTwiceOnExitOneAndOnceOnLogout() async {
+    func testRunnerIsCalledThreeTimesOnExitOneAndOnceOnLogout() async {
         let exitOne = ProviderCallCount()
         _ = await service({ arguments in
             if arguments[2] == "zai" { exitOne.increment() }
@@ -248,7 +248,7 @@ final class FetchFailureRetentionTests: XCTestCase {
                 ? Fixtures.commandResult(#"{"provider":"zai","error":{"message":"HTTP 503"}}"#, status: 1)
                 : Fixtures.commandResult("[]")
         }).fetchAll(timeZone: utc, calendar: utcCalendar)
-        XCTAssertEqual(exitOne.count, 2)
+        XCTAssertEqual(exitOne.count, 3)
 
         let loggedOut = ProviderCallCount()
         _ = await service({ arguments in

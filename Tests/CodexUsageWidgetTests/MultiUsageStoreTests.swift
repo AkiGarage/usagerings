@@ -139,7 +139,7 @@ final class MultiUsageStoreTests: XCTestCase {
         XCTAssertEqual(graced.limit, before, "A transient timeout must not replace a previous value with ?")
         XCTAssertFalse(graced.isStale, "One failure does not dim a reading still within the grace period")
         XCTAssertTrue(ServiceRowModel.rows(for: store.snapshot).first { $0.id.hasPrefix("zai-") }?.failureText?.contains("Stale") == true)
-        XCTAssertEqual(state.failedAttempts, 2, "A timeout gets exactly one retry")
+        XCTAssertEqual(state.failedAttempts, 3, "A timeout gets exactly two retries")
         store.clock = { Date().addingTimeInterval(MultiUsageStore.staleGrace + 1) }
         store.refresh()
         try await waitUntil("failure after the grace period") { !store.isRefreshing }

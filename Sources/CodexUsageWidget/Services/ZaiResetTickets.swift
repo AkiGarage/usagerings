@@ -90,34 +90,36 @@ struct ZaiResetTicketClient: Sendable {
         }
     }
 
+    static let configuredAPIKey: @Sendable () throws -> String = {
+        struct Config: Decodable { let providers: [Provider] }
+        struct Provider: Decodable {
+            let id: String
+            let apiKey: String?
+            let region: String?
+            let tokenAccounts: TokenAccounts?
+        }
+        struct TokenAccounts: Decodable { let accounts: [Account] }
+        struct Account: Decodable {}
+        // Match default CodexBar config precedence. Overrides/account selection need separate proof.
+        let environment = ProcessInfo.processInfo.environment
+        guard ["CODEXBAR_CONFIG", "Z_AI_API_HOST", "Z_AI_QUOTA_URL"].allSatisfy({ environment[$0] == nil }) else {
+            throw ZaiResetTickets.InvalidResponse.invalid
+        }
+        let home = FileManager.default.homeDirectoryForCurrentUser
+        let paths = [".config/codexbar/config.json", ".codexbar/config.json"].map { home.appendingPathComponent($0) }
+        guard let path = paths.first(where: { FileManager.default.fileExists(atPath: $0.path) }) else {
+            throw ZaiResetTickets.InvalidResponse.invalid
+        }
+        let config = try JSONDecoder().decode(Config.self, from: Data(contentsOf: path))
+        guard let provider = config.providers.first(where: { $0.id == "zai" }),
+              provider.region == nil || provider.region == "global",
+              provider.tokenAccounts?.accounts.isEmpty != false,
+              let key = provider.apiKey else { throw ZaiResetTickets.InvalidResponse.invalid }
+        return key
+    }
+
     static func live() -> Self {
-        Self(loadKey: {
-            struct Config: Decodable { let providers: [Provider] }
-            struct Provider: Decodable {
-                let id: String
-                let apiKey: String?
-                let region: String?
-                let tokenAccounts: TokenAccounts?
-            }
-            struct TokenAccounts: Decodable { let accounts: [Account] }
-            struct Account: Decodable {}
-            // Match default CodexBar config precedence. Overrides/account selection need separate proof.
-            let environment = ProcessInfo.processInfo.environment
-            guard ["CODEXBAR_CONFIG", "Z_AI_API_HOST", "Z_AI_QUOTA_URL"].allSatisfy({ environment[$0] == nil }) else {
-                throw ZaiResetTickets.InvalidResponse.invalid
-            }
-            let home = FileManager.default.homeDirectoryForCurrentUser
-            let paths = [".config/codexbar/config.json", ".codexbar/config.json"].map { home.appendingPathComponent($0) }
-            guard let path = paths.first(where: { FileManager.default.fileExists(atPath: $0.path) }) else {
-                throw ZaiResetTickets.InvalidResponse.invalid
-            }
-            let config = try JSONDecoder().decode(Config.self, from: Data(contentsOf: path))
-            guard let provider = config.providers.first(where: { $0.id == "zai" }),
-                  provider.region == nil || provider.region == "global",
-                  provider.tokenAccounts?.accounts.isEmpty != false,
-                  let key = provider.apiKey else { throw ZaiResetTickets.InvalidResponse.invalid }
-            return key
-        }, transport: { request in
+        Self(loadKey: configuredAPIKey, transport: { request in
             let config = URLSessionConfiguration.ephemeral
             config.httpCookieStorage = nil
             config.httpShouldSetCookies = false
