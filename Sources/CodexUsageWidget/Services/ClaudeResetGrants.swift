@@ -123,7 +123,7 @@ struct ClaudeResetGrantsClient: Sendable {
             return .notLoggedIn
         }
         do {
-            let (data, status, retryAfter) = try await transport(request(token: token))
+            let (data, status, retryAfter) = try await transport(Self.request(token: token, timeout: Self.timeout))
             switch status {
             case 200:
                 return Self.parse(data)
@@ -156,16 +156,16 @@ struct ClaudeResetGrantsClient: Sendable {
         return versions.max { $0.lexicographicallyPrecedes($1) }.map { $0.map(String.init).joined(separator: ".") }
     }
 
-    private func request(token: String) -> URLRequest {
-        var request = URLRequest(url: Self.endpoint)
+    static func request(token: String, timeout: TimeInterval) -> URLRequest {
+        var request = URLRequest(url: endpoint)
         request.httpMethod = "GET"
-        request.timeoutInterval = Self.timeout
+        request.timeoutInterval = timeout
         request.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
         request.setValue("oauth-2025-04-20", forHTTPHeaderField: "anthropic-beta")
         request.setValue("application/json", forHTTPHeaderField: "Accept")
         // Claude only includes reset grants for recent Claude Code clients, which identify as
         // `claude-cli/<version> (external, cli)` (Claude Code 2.1.319's own builder, KB()).
-        request.setValue(Self.userAgent, forHTTPHeaderField: "User-Agent")
+        request.setValue(userAgent, forHTTPHeaderField: "User-Agent")
         request.httpShouldHandleCookies = false
         return request
     }
@@ -302,7 +302,7 @@ struct ClaudeResetGrantsClient: Sendable {
         pattern: #"^(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2})(?:\.(\d+))?(Z|[+-]\d{2}:?\d{2})$"#
     )
 
-    private static func timestamp(_ raw: String) -> Date? {
+    static func timestamp(_ raw: String) -> Date? {
         guard let regex = timestampRegex,
               let match = regex.firstMatch(in: raw, range: NSRange(raw.startIndex..., in: raw)),
               let baseRange = Range(match.range(at: 1), in: raw),
@@ -464,19 +464,21 @@ struct ClaudeResetGrantsClient: Sendable {
     static func live() -> Self {
         Self(loadToken: { configDir in
             try await ClaudeOAuthCredential.live(configDir: configDir)
-        }, transport: { request in
-            let configuration = URLSessionConfiguration.ephemeral
-            configuration.httpCookieStorage = nil
-            configuration.httpShouldSetCookies = false
-            configuration.urlCredentialStorage = nil
-            configuration.urlCache = nil
-            configuration.requestCachePolicy = .reloadIgnoringLocalCacheData
-            let session = URLSession(configuration: configuration, delegate: NoRedirect(), delegateQueue: nil)
-            defer { session.invalidateAndCancel() }
-            let (data, response) = try await session.data(for: request)
-            let http = response as? HTTPURLResponse
-            return (data, http?.statusCode ?? 0, http?.value(forHTTPHeaderField: "Retry-After"))
-        })
+        }, transport: liveTransport)
+    }
+
+    static let liveTransport: Transport = { request in
+        let configuration = URLSessionConfiguration.ephemeral
+        configuration.httpCookieStorage = nil
+        configuration.httpShouldSetCookies = false
+        configuration.urlCredentialStorage = nil
+        configuration.urlCache = nil
+        configuration.requestCachePolicy = .reloadIgnoringLocalCacheData
+        let session = URLSession(configuration: configuration, delegate: NoRedirect(), delegateQueue: nil)
+        defer { session.invalidateAndCancel() }
+        let (data, response) = try await session.data(for: request)
+        let http = response as? HTTPURLResponse
+        return (data, http?.statusCode ?? 0, http?.value(forHTTPHeaderField: "Retry-After"))
     }
 
     private final class NoRedirect: NSObject, URLSessionTaskDelegate, Sendable {

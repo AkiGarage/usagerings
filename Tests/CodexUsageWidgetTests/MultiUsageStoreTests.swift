@@ -139,7 +139,7 @@ final class MultiUsageStoreTests: XCTestCase {
         XCTAssertEqual(bar.limit, before, "A transient timeout must not replace a previous value with ?")
         XCTAssertTrue(bar.isStale)
         XCTAssertTrue(ServiceRowModel.rows(for: store.snapshot).first { $0.id.hasPrefix("zai-") }?.failureText?.contains("Stale") == true)
-        XCTAssertEqual(state.failedAttempts, 2, "A timeout gets exactly one retry")
+        XCTAssertEqual(state.failedAttempts, 3, "A timeout gets exactly two retries")
         XCTAssertTrue(MultiCollapsedUsageView.accessibilitySummary(for: bar, rows: ServiceRowModel.rows(for: store.snapshot)).contains("Stale"))
         XCTAssertNotNil(CollapsedUsageBar.bars(for: store.snapshot).first { $0.provider == .codex }?.limit)
         state.recover()

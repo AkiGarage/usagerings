@@ -87,25 +87,30 @@ enum ClaudeCLIAccountSettings {
     }
 }
 
-/// Claude usage via `CodexBarCLI usage --provider claude --source cli`, one run per configured
-/// config dir (CLAUDE_CONFIG_DIR). Runs take 10-30 s, so callers never wait: cached values are
+/// Claude usage per configured config dir (CLAUDE_CONFIG_DIR): the usage API first, then
+/// `CodexBarCLI usage --provider claude --source cli`. Those runs take 10-30 s, so callers never wait: cached values are
 /// returned at once and due accounts are refreshed one after another in the background.
 final class ClaudeCLIUsage: Sendable {
     static let arguments = ["usage", "--provider", "claude", "--source", "cli", "--format", "json"]
     static let sourceTitle = "取得元"
     static let cliSource = "CodexBar CLI"
     static let cachedSource = "CodexBar CLI（前回値）"
+    static let directSource = "Anthropic API"
+    static let cachedDirectSource = "Anthropic API（前回値）"
 
     typealias Runner = @Sendable (_ arguments: [String], _ environment: [String: String]?) async throws
         -> CodexUsageService.CommandResult
     enum LoginStatus: Sendable {
-        case loggedIn, loggedOut, unverified
+        /// `unavailable` is a timed-out or unlaunchable status check: temporary, so caches stay.
+        case loggedIn, loggedOut, unverified, unavailable
     }
     struct LoginCheck: Sendable {
         let status: LoginStatus
         var executable: String? = nil
     }
     typealias LoginProbe = @Sendable (_ configDir: String?) async -> LoginCheck
+    /// Direct usage API reading; nil falls back to CodexBar. Never decides logout.
+    typealias Direct = @Sendable (_ configDir: String?) async -> ProviderSection?
     /// Reset grants cached by Claude Desktop for the organization of this config dir, or nil.
     typealias DesktopResets = @Sendable (_ configDir: String?, _ now: Date) -> ClaudeDesktopResetCache.Reading?
     /// Current organization UUID recorded in this config dir's local state file, independent of Desktop cache.
@@ -120,6 +125,7 @@ final class ClaudeCLIUsage: Sendable {
         var verifiedLogin: (at: Date, check: LoginCheck)?
         /// Identity CodexBar reported for this folder (salted digest only).
         var sourceID: AccountID?
+        var fromDirect = false
         /// Last verified organization UUID for this folder (in memory only, never logged).
         var organizationID: String?
         var maskedEmail: String?
@@ -160,6 +166,7 @@ final class ClaudeCLIUsage: Sendable {
 
     private let runner: Runner
     private let loginProbe: LoginProbe?
+    private let direct: Direct?
     private let refreshInterval: TimeInterval
     private let activeRefreshInterval: TimeInterval
     private let idleRefreshInterval: TimeInterval
@@ -186,7 +193,9 @@ final class ClaudeCLIUsage: Sendable {
          desktopResets: DesktopResets? = nil, organizationProbe: OrganizationProbe? = nil,
          loginProbe: LoginProbe? = nil, activityProbe: ActivityProbe? = nil,
          activeRefreshInterval: TimeInterval = ClaudeCLIUsage.defaultActiveInterval,
-         idleRefreshInterval: TimeInterval = ClaudeCLIUsage.defaultIdleInterval) {
+         idleRefreshInterval: TimeInterval = ClaudeCLIUsage.defaultIdleInterval,
+         direct: Direct? = nil) {
+        self.direct = direct
         self.runner = runner
         self.loginProbe = loginProbe
         self.desktopResets = desktopResets
@@ -210,7 +219,8 @@ final class ClaudeCLIUsage: Sendable {
     }
 
     static func live(cliPath: String, timeout: TimeInterval = 60) -> ClaudeCLIUsage {
-        ClaudeCLIUsage(runner: { arguments, environment in
+        let client = DirectUsageClient.live()
+        return ClaudeCLIUsage(runner: { arguments, environment in
             guard let claudePath = environment?["CLAUDE_CLI_PATH"],
                   FileManager.default.isExecutableFile(atPath: claudePath) else {
                 throw CodexUsageError.commandFailed(-1, "Verified Claude CLI unavailable")
@@ -227,7 +237,8 @@ final class ClaudeCLIUsage: Sendable {
                                               environment: env)
                 .run(arguments)
         }, failureLog: .live(), grantsClient: .live(), desktopResets: liveDesktopResets,
-           organizationProbe: liveOrganization, loginProbe: liveLoginCheck, activityProbe: liveRecentActivity)
+           organizationProbe: liveOrganization, loginProbe: liveLoginCheck, activityProbe: liveRecentActivity,
+           direct: { await client.claude(configDir: $0) })
     }
 
     /// Bounded local-only check: newest `.jsonl` modification timestamp in this profile's
@@ -313,7 +324,7 @@ final class ClaudeCLIUsage: Sendable {
         environment["CLAUDE_CONFIG_DIR"] = configDir ?? ""
         guard let result = try? await SubprocessRunner(executableURL: URL(fileURLWithPath: path),
                                                       timeout: 15, environment: environment).run(["auth", "status", "--json"]) else {
-            return LoginCheck(status: .unverified)
+            return LoginCheck(status: .unavailable)
         }
         let status = loginStatus(result, expectedDir: configDir ?? NSHomeDirectory() + "/.claude")
         return LoginCheck(status: status, executable: path)
@@ -327,7 +338,8 @@ final class ClaudeCLIUsage: Sendable {
             let configDirectory: String?
             let authMethod: String?
         }
-        guard !result.timedOut, let status = try? JSONDecoder().decode(Status.self, from: result.stdout) else {
+        if result.timedOut { return .unavailable }
+        guard let status = try? JSONDecoder().decode(Status.self, from: result.stdout) else {
             return .unverified
         }
         // Older official CLIs omit configDirectory. They still receive the explicit profile environment.
@@ -492,9 +504,14 @@ final class ClaudeCLIUsage: Sendable {
             // Default login: blank value strips any inherited CLAUDE_CONFIG_DIR (see SubprocessRunner).
             var env = ["CLAUDE_CONFIG_DIR": account.configDir ?? ""]
             let verified = state.withLock { $0.entries[Self.key(account)]?.verifiedLogin }
+            let directSection = await direct?(account.configDir)
+            let isDirect = directSection != nil
             let check: LoginCheck
-            let reuse = reuseLogin && verified.map { (0..<180).contains(started.timeIntervalSince($0.at)) } == true
-            if reuse, let verified {
+            let reuse = isDirect
+                || (reuseLogin && verified.map { (0..<180).contains(started.timeIntervalSince($0.at)) } == true)
+            if isDirect {
+                check = LoginCheck(status: .loggedIn)
+            } else if reuse, let verified {
                 check = verified.check
             } else {
                 check = await loginProbe?(account.configDir) ?? LoginCheck(status: .loggedIn)
@@ -503,9 +520,11 @@ final class ClaudeCLIUsage: Sendable {
             env["CLAUDE_CLI_PATH"] = check.executable
             guard !Task.isCancelled, isCurrent(generation) else { return }
             do {
-                if login == .loggedOut {
+                if let directSection {
+                    parsed = directSection
+                } else if login == .loggedOut {
                     failure = (.logout, nil, Self.loginRequired, false)
-                } else if login == .unverified {
+                } else if login == .unverified || login == .unavailable {
                     failure = (.transport, nil, "Claude Code のログイン状態を確認できません", false)
                 } else {
                     let result = try await runner(Self.arguments, env)
@@ -542,26 +561,44 @@ final class ClaudeCLIUsage: Sendable {
             let parsedValue = parsed, maskedValue = masked, reportedValue = reported
             let failureValue = failure
             let profileUnavailable = login != .loggedIn || failureValue?.reason == .logout
+            let organization = organizationProbe?(account.configDir)
             let current = state.withLock { s -> Bool in
                 guard s.generation == generation else { return false }
                 var entry = s.entries[Self.key(account)] ?? Entry()
                 entry.attemptedAt = started
+                if let organization, let previous = entry.organizationID, organization != previous {
+                    entry.section = nil
+                    entry.fetchedAt = nil
+                    entry.sourceID = nil
+                    entry.maskedEmail = nil
+                    entry.grants = nil
+                    entry.lastLoadedOAuthGrants = nil
+                    entry.oauthLoadedAt = nil
+                    entry.grantsRateLimitStreak = 0
+                    entry.desktopResets = nil
+                    entry.desktopHighWater = nil
+                }
                 if profileUnavailable {
                     entry.verifiedLogin = nil
                 } else if !reuse {
                     entry.verifiedLogin = (started, check)
                 }
                 if let parsedValue {
-                    if entry.sourceID != reportedValue {
+                    // The usage API names no account, so a direct reading keeps the last reported one.
+                    let sourceID = isDirect ? entry.sourceID : reportedValue
+                    let firstReportAfterDirect = entry.fromDirect && entry.sourceID == nil
+                    if entry.sourceID != sourceID, !firstReportAfterDirect {
                         entry.grants = nil
                         entry.lastLoadedOAuthGrants = nil
                         entry.grantsRateLimitStreak = 0
                         // Missing identity is not evidence of a new owner for older Desktop data.
-                        if entry.sourceID != nil, reportedValue != nil { entry.oauthLoadedAt = nil }
+                        if entry.sourceID != nil, sourceID != nil { entry.oauthLoadedAt = nil }
                     }
-                    entry.section = parsedValue; entry.fetchedAt = started
-                    entry.sourceID = reportedValue
-                    entry.maskedEmail = maskedValue
+                    entry.section = parsedValue
+                    entry.fetchedAt = parsedValue.windows.compactMap(\.observedAt).first ?? started
+                    entry.fromDirect = isDirect
+                    entry.sourceID = sourceID
+                    if !isDirect { entry.maskedEmail = maskedValue }
                     entry.failureReason = nil
                     entry.failureMessage = nil
                     entry.rateLimitStreak = 0
@@ -578,7 +615,7 @@ final class ClaudeCLIUsage: Sendable {
                     } else {
                         entry.failureMessage = failureValue.message
                     }
-                    if profileUnavailable {
+                    if profileUnavailable, login != .unavailable {
                         // A failed check cannot authorize ticket reads. Only logout invalidates usage.
                         if failureValue.reason == .logout {
                             entry.section = nil
@@ -701,6 +738,11 @@ final class ClaudeCLIUsage: Sendable {
         }
     }
 
+    private static func sourceName(direct: Bool, cached: Bool) -> String {
+        if direct { return cached ? cachedDirectSource : directSource }
+        return cached ? cachedSource : cliSource
+    }
+
     private static func build(accounts: [ClaudeCLIAccount], entries: [String: Entry], now: Date,
                               staleAge: TimeInterval, maxCacheAge: TimeInterval, salt: Data?,
                               tickets retryAt: [String: Date]? = nil) -> Result? {
@@ -752,13 +794,14 @@ final class ClaudeCLIUsage: Sendable {
                 continue
             }
             anyValue = true
-            let lastAttemptFailed = (entry?.attemptedAt).map { $0 > entry!.fetchedAt! } ?? false
+            let lastAttemptFailed = entry?.failureReason != nil
+                && (entry?.attemptedAt).map { $0 > entry!.fetchedAt! } ?? false
             let fromCache = age >= staleAge || lastAttemptFailed
             anyCached = anyCached || fromCache
             combined.windows += cached.windows.map { var w = $0; w.accountIndex = index; if w.observedAt == nil { w.observedAt = entry?.fetchedAt }; return w }
             combined.stats += cached.stats.filter { $0.title != sourceTitle }.map { var s = $0; s.accountIndex = index; return s }
             combined.stats.append(ProviderStat(title: sourceTitle,
-                                               valueText: "\(fromCache ? cachedSource : cliSource) · \(account.label): \(account.displayDir)",
+                                               valueText: "\(sourceName(direct: entry?.fromDirect == true, cached: fromCache)) · \(account.label): \(account.displayDir)",
                                                accountIndex: index))
             var item = ProviderAccount(index: index, id: id)
             if fromCache, let fetched = entry?.fetchedAt {

@@ -3,7 +3,7 @@ import os
 @testable import CodexUsageWidget
 
 final class RetrySafetyTests: XCTestCase {
-    func testLaunchFailureRetriesOnlyOnce() async {
+    func testLaunchFailureRetriesOnlyTwice() async {
         let calls = LaunchCalls()
         let service = MultiUsageService(commandRunner: { args in
             if args[2] == "zai" {
@@ -13,11 +13,11 @@ final class RetrySafetyTests: XCTestCase {
             return CodexUsageService.CommandResult(terminationStatus: 1, stdout: Data(), stderr: Data())
         }, retryDelay: 0)
         let result = await service.fetchAll()
-        XCTAssertEqual(calls.count, 2)
+        XCTAssertEqual(calls.count, 3)
         XCTAssertEqual(result.sections.first { $0.provider == .zai }?.failureReason, .launchFailure)
     }
 
-    func testCliOnlyProvidersRetryLaunchFailureOnceWithCliSource() async {
+    func testCliOnlyProvidersRetryLaunchFailureTwiceWithCliSource() async {
         let calls = OSAllocatedUnfairLock<[[String]]>(initialState: [])
         let service = MultiUsageService(commandRunner: { args in
             if args[2] == "grok" || args[2] == "antigravity" {
@@ -28,8 +28,8 @@ final class RetrySafetyTests: XCTestCase {
         }, retryDelay: 0)
         let result = await service.fetchAll()
         let recorded = calls.withLock { $0 }
-        XCTAssertEqual(recorded.filter { $0[2] == "grok" }.count, 2)
-        XCTAssertEqual(recorded.filter { $0[2] == "antigravity" }.count, 2)
+        XCTAssertEqual(recorded.filter { $0[2] == "grok" }.count, 3)
+        XCTAssertEqual(recorded.filter { $0[2] == "antigravity" }.count, 3)
         XCTAssertTrue(recorded.allSatisfy { $0.contains("--source") && $0[$0.firstIndex(of: "--source")! + 1] == "cli" })
         XCTAssertEqual(result.sections.first { $0.provider == .grok }?.failureReason, .launchFailure)
     }

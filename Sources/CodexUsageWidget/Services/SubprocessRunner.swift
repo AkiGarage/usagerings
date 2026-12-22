@@ -6,11 +6,12 @@ import os
 /// wait, and a SIGTERM-then-SIGKILL timeout.
 ///
 /// Drains start before `waitUntilExit` because a child that fills the pipe
-/// buffer blocks on write and would never exit for us to wait on. The pid
-/// cannot be reused during an escalation: the child is always our direct
-/// child and stays unreaped until `waitUntilExit` returns, so the kernel
-/// keeps it in the process table and the late SIGKILL can only reach it,
-/// never an unrelated process.
+/// buffer blocks on write and would never exit for us to wait on.
+///
+/// Foundation starts each child as the leader of its own process group, so a
+/// timeout or cancellation signals the group and reaches the helpers the child
+/// started. Helpers that made a group of their own are found by walking the
+/// child's descendants. Nothing is ever looked up by name.
 struct SubprocessRunner: Sendable {
     let executableURL: URL
     var timeout: TimeInterval = 20
@@ -103,7 +104,8 @@ struct SubprocessRunner: Sendable {
         for (pipe, cell) in [(stdoutPipe, stdoutCell), (stderrPipe, stderrCell)] {
             drains.enter()
             Self.queue.async {
-                cell.withLock { $0 = pipe.fileHandleForReading.readDataToEndOfFile() }
+                let data = pipe.fileHandleForReading.readDataToEndOfFile()
+                cell.withLock { $0 = data }
                 drains.leave()
             }
         }
@@ -122,8 +124,12 @@ struct SubprocessRunner: Sendable {
         Self.queue.asyncAfter(deadline: .now() + timeout, execute: timeoutItem)
 
         process.waitUntilExit()
+        // A helper that outlives the child keeps the pipes open; it must not hang the run.
+        if drains.wait(timeout: .now() + killGrace) == .timedOut {
+            termination.killLeftovers()
+            _ = drains.wait(timeout: .now() + killGrace + 5)
+        }
         timeoutItem.cancel()
-        drains.wait()
 
         return CodexUsageService.CommandResult(
             terminationStatus: process.terminationStatus,
@@ -178,7 +184,7 @@ private final class TerminationState: @unchecked Sendable {
             current.timedOut = current.timedOut || markTimedOut
             return current.process
         }
-        guard let process, process.isRunning else { return }
+        guard let process, process.processIdentifier > 0 else { return }
         claimDeliveryAndDeliver(process)
     }
 
@@ -190,7 +196,7 @@ private final class TerminationState: @unchecked Sendable {
             current.delivered = true
             return current.process
         }
-        guard let process, process.isRunning else { return }
+        guard let process, process.processIdentifier > 0 else { return }
         deliver(process)
     }
 
@@ -206,14 +212,51 @@ private final class TerminationState: @unchecked Sendable {
         deliver(process)
     }
 
-    /// SIGTERM first, SIGKILL after the grace. The child is our direct child
-    /// and stays unreaped until `waitUntilExit` returns, so both signals can
-    /// only reach it, never a reused pid.
+    /// The child has exited but something in its group still holds its pipes.
+    /// While a member lives the group id cannot be reused.
+    func killLeftovers() {
+        guard let pid = state.withLock({ $0.process?.processIdentifier }), pid > 1 else { return }
+        kill(-pid, SIGKILL)
+    }
+
+    /// SIGTERM first, SIGKILL after the grace, to the whole tree. The escaped
+    /// helpers are listed before the first signal, while the tree is intact.
     private func deliver(_ process: Process) {
-        process.terminate()
+        let pid = process.processIdentifier
+        guard pid > 1 else { return }
+        let descendants = process.isRunning ? Self.descendants(of: pid) : []
+        Self.signal(process, descendants, SIGTERM)
         SubprocessRunner.queue.asyncAfter(deadline: .now() + killGrace) {
-            guard process.isRunning else { return }
-            kill(process.processIdentifier, SIGKILL)
+            Self.signal(process, descendants, SIGKILL)
         }
+    }
+
+    private struct Descendant: Sendable {
+        let pid: pid_t
+        let group: pid_t
+    }
+
+    private static func signal(_ process: Process, _ descendants: [Descendant], _ number: Int32) {
+        let pid = process.processIdentifier
+        kill(-pid, number)
+        if process.isRunning { kill(pid, number) }
+        for descendant in descendants where getpgid(descendant.pid) == descendant.group {
+            kill(descendant.pid, number)
+        }
+    }
+
+    private static func descendants(of root: pid_t) -> [Descendant] {
+        var found: [Descendant] = []
+        var seen: Set<pid_t> = [root]
+        var pending = [root]
+        while let parent = pending.popLast() {
+            var children = [pid_t](repeating: 0, count: 256)
+            let count = proc_listchildpids(parent, &children, Int32(children.count * MemoryLayout<pid_t>.stride))
+            for child in children.prefix(max(0, Int(count))) where child > 1 && seen.insert(child).inserted {
+                found.append(Descendant(pid: child, group: getpgid(child)))
+                pending.append(child)
+            }
+        }
+        return found
     }
 }

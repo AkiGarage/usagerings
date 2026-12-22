@@ -8,8 +8,17 @@ struct MultiUsageService: Sendable {
     private let claudeRateLimitMonitor: ClaudeRateLimitMonitor?
     private let claudeCLI: ClaudeCLIUsage?
     private let openDesignClient: OpenDesignUsageClient?
+    private let zaiDirect: ZaiDirect?
     private let retryDelay: TimeInterval
+    private let sleep: Sleep
+    private let jitter: @Sendable () -> Double
     private let fetchFailureLog: FetchFailureLog?
+
+    typealias ZaiDirect = @Sendable () async -> ProviderSection?
+    typealias Sleep = @Sendable (TimeInterval) async throws -> Void
+
+    static let codexBarTimeout: TimeInterval = 30
+    private static let maxRetries = 2
 
     var claudeUsage: ClaudeCLIUsage? { claudeCLI }
 
@@ -20,7 +29,10 @@ struct MultiUsageService: Sendable {
         claudeRateLimitMonitor: ClaudeRateLimitMonitor? = nil,
         claudeCLI: ClaudeCLIUsage? = nil,
         openDesignClient: OpenDesignUsageClient? = nil,
-        retryDelay: TimeInterval = 2.5,
+        zaiDirect: ZaiDirect? = nil,
+        retryDelay: TimeInterval = 2,
+        sleep: @escaping Sleep = { try await Task.sleep(for: .seconds($0)) },
+        jitter: @escaping @Sendable () -> Double = { Double.random(in: -0.2...0.2) },
         failureLog: FetchFailureLog? = nil
     ) {
         self.cliPath = cliPath
@@ -29,9 +41,17 @@ struct MultiUsageService: Sendable {
         self.claudeRateLimitMonitor = claudeRateLimitMonitor ?? (commandRunner == nil ? .live() : nil)
         self.claudeCLI = claudeCLI ?? (commandRunner == nil ? Self.sharedClaudeCLI(cliPath) : nil)
         self.openDesignClient = openDesignClient ?? (commandRunner == nil ? .live() : nil)
+        self.zaiDirect = zaiDirect ?? (commandRunner == nil ? Self.liveZaiDirect : nil)
         self.retryDelay = retryDelay
+        self.sleep = sleep
+        self.jitter = jitter
         self.fetchFailureLog = failureLog ?? (commandRunner == nil ? .live() : nil)
     }
+
+    private static let liveZaiDirect: ZaiDirect = {
+        let client = DirectUsageClient.live()
+        return { await client.zai() }
+    }()
 
     private static let claudeCLICache = OSAllocatedUnfairLock<[String: ClaudeCLIUsage]>(initialState: [:])
     private static func sharedClaudeCLI(_ path: String) -> ClaudeCLIUsage {
@@ -217,6 +237,9 @@ struct MultiUsageService: Sendable {
         timeZone: TimeZone,
         calendar: Calendar
     ) async -> ProviderResult {
+        if provider == .zai, let section = await zaiDirect?() {
+            return ProviderResult(provider: provider, section: section, codexSnapshot: nil)
+        }
         do {
             let result = try await run(provider, now: now, timeZone: timeZone, calendar: calendar)
             if result.timedOut {
@@ -347,7 +370,12 @@ struct MultiUsageService: Sendable {
     ) async throws -> CodexUsageService.CommandResult {
         let arguments = Self.usageArguments(provider)
         func attempt(_ arguments: [String]) async throws -> CodexUsageService.CommandResult {
-            var retried = false
+            var retries = 0
+            func backOff() async throws {
+                let delay = retryDelay * (retries == 0 ? 1 : 2.5) * (1 + jitter())
+                retries += 1
+                if delay > 0 { try await sleep(delay) }
+            }
             while true {
                 try Task.checkCancellation()
                 do {
@@ -355,28 +383,30 @@ struct MultiUsageService: Sendable {
                     if let commandRunner {
                         result = try commandRunner(arguments)
                     } else {
-                        let timeout: TimeInterval = provider == .antigravity ? 15 : 30
                         let environment: [String: String]? = switch provider {
                         case .codex: CodexUsageService.codexEnvironmentOverride()
                         case .antigravity: Self.antigravityEnvironmentOverride()
                         default: nil
                         }
                         let runner = SubprocessRunner(
-                            executableURL: URL(fileURLWithPath: cliPath), timeout: timeout,
+                            executableURL: URL(fileURLWithPath: cliPath), timeout: Self.codexBarTimeout,
                             environment: environment)
                         result = try await runner.run(arguments)
                     }
-                    if result.timedOut && !retried { retried = true; continue }
-                    if result.terminationStatus != 0, !retried,
-                       !Self.isLogout(stdout: result.stdout, stderr: result.stderr),
-                       partialResult(for: provider, result: result, now: now, timeZone: timeZone, calendar: calendar) == nil {
-                        retried = true
-                        if retryDelay > 0 { try? await Task.sleep(for: .seconds(retryDelay)) }
+                    let transient = result.timedOut || (result.terminationStatus != 0
+                        && !Self.isLogout(stdout: result.stdout, stderr: result.stderr)
+                        && !Self.isPermanentFailure(stdout: result.stdout, stderr: result.stderr)
+                        && partialResult(for: provider, result: result, now: now, timeZone: timeZone, calendar: calendar) == nil)
+                    if transient, retries < Self.maxRetries {
+                        try await backOff()
                         continue
                     }
                     return result
                 } catch let error as CodexUsageError {
-                    if case .commandFailed(-1, _) = error, !retried { retried = true; continue }
+                    if case .commandFailed(-1, _) = error, retries < Self.maxRetries {
+                        try await backOff()
+                        continue
+                    }
                     throw error
                 }
             }
@@ -421,6 +451,15 @@ struct MultiUsageService: Sendable {
         switch provider {
         case .antigravity, .grok, .claude: ["--source", "cli"]
         case .codex, .zai, .minimax, .kimi, .deepseek, .opendesign, .gemini: []
+        }
+    }
+
+    static func isPermanentFailure(stdout: Data, stderr: Data) -> Bool {
+        let phrases = ["no token accounts configured", "not configured", "missing api key",
+                       "no available fetch strategy", "not installed"]
+        return [stdout, stderr].contains { data in
+            let text = String(decoding: data, as: UTF8.self).lowercased()
+            return phrases.contains { text.contains($0) }
         }
     }
 
