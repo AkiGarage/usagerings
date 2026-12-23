@@ -263,7 +263,7 @@ function barLayout(count, barZoom = 1, menuBarHeight = 37) {
   return { width, height, d, left: (width - (count * (d + 5) - 5)) / 2, top: (height - d) / 2 };
 }
 
-function tabGauge(m, d, highlighted) {
+function tabGauge(m, d, highlighted, lockStyle) {
   const blocked = !!m.block, c = d / 2;
   const outerW = Math.max(1.5, d * 0.095), innerW = Math.max(1.4, d * 0.08), gap = Math.max(0.7, d * 0.045);
   const showInner = !!m.inner && d >= 18, showGap = !!m.inner && d >= 12;
@@ -286,7 +286,13 @@ function tabGauge(m, d, highlighted) {
     svg += arc(c, c, innerR, shown(m, m.inner) / 100, innerW, ...(blocked ? [COLOR.white, grey] : paint(m.inner, 0.8)));
   }
   const low = (w) => w.left < 20;
-  if (blocked) {
+  const timeOnly = blocked && lockStyle === 'time' && m.block.until !== Infinity;
+  if (timeOnly) {
+    // Opt-in (demo video): no date line, so the padlock and time stay readable on a phone.
+    // The baseline matches the weekly digit of the neighbouring rings.
+    svg += lock(c, c - d * 0.05, d * 0.34, 0.88);
+    svg += text(c, d * 0.95, clock(m.block.until), d * 0.3, { weight: 700, alpha: 0.95, anchor: 'middle', tracking: '-0.02em' });
+  } else if (blocked) {
     svg += lock(c, c - d * 0.2, d * 0.26, SECONDARY * 0.65);
     const size = Math.max(5, d * 0.22);
     const [date, time] = recoveryLines(m.block.until);
@@ -314,7 +320,9 @@ function tabGauge(m, d, highlighted) {
   if (highlighted) {
     const w = Math.max(1, Math.max(2, d * 0.16) * 0.28);
     const stroke = blocked ? `stroke="#fff" stroke-opacity="${n(grey)}"` : `stroke="${m.def.color}" stroke-opacity="0.9"`;
-    svg += `<circle cx="${n(c)}" cy="${n(c)}" r="${n(c - w / 2)}" fill="none" ${stroke} stroke-width="${n(w)}" style="filter:drop-shadow(0 0 1.5px color-mix(in srgb, ${m.def.color} 50%, transparent))"/>`;
+    // With the large time the outline is open at the bottom like the gauge (230° from 155°), clear of the digits.
+    const open = timeOnly ? ' pathLength="360" stroke-dasharray="230 130" stroke-dashoffset="-155" stroke-linecap="round"' : '';
+    svg += `<circle cx="${n(c)}" cy="${n(c)}" r="${n(c - w / 2)}" fill="none" ${stroke} stroke-width="${n(w)}"${open} style="filter:drop-shadow(0 0 1.5px color-mix(in srgb, ${m.def.color} 50%, transparent))"/>`;
   }
   return svg;
 }
@@ -584,8 +592,11 @@ function mount(el, kind, scale) {
 
 const select = (providers) => (providers ? RINGS.filter((r) => providers.includes(r.id)) : RINGS);
 
-/** The collapsed ring bar. */
-export function createBar(el, { providers, scale = 1, barZoom = 1, menuBarHeight = 37 } = {}) {
+/**
+ * The collapsed ring bar. `lockStyle: 'time'` draws a locked ring as a large padlock and time only
+ * (not the app's look); it falls back to the default when the unlock time is unknown.
+ */
+export function createBar(el, { providers, scale = 1, barZoom = 1, menuBarHeight = 37, lockStyle } = {}) {
   const defs = select(providers);
   const layout = barLayout(defs.length, barZoom, menuBarHeight);
   const dom = mount(el, 'bar', scale);
@@ -603,7 +614,7 @@ export function createBar(el, { providers, scale = 1, barZoom = 1, menuBarHeight
         const g = rings.get(def.id);
         const m = model(def, state.rings?.[def.id], now);
         g.setAttribute('opacity', m.stale ? '0.55' : '1');
-        g.innerHTML = tabGauge(m, layout.d, state.highlight === def.id);
+        g.innerHTML = tabGauge(m, layout.d, state.highlight === def.id, lockStyle);
       }
     },
     ringEl: (id) => rings.get(id) ?? null,

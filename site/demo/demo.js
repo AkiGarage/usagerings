@@ -260,7 +260,8 @@ const cardSlotEl = document.getElementById('card-slot');
 const cursorEl = document.getElementById('cursor');
 const stageEl = document.getElementById('stage');
 
-const bar = createBar(barSlotEl, { scale: SCALE });
+// barZoom 1.3 makes the bar 280pt wide, the same as the card.
+const bar = createBar(barSlotEl, { scale: SCALE, barZoom: 1.3, lockStyle: 'time' });
 const card = createDetailCard(cardSlotEl, { id: 'claude', scale: SCALE });
 
 let cursorPlaced = false;
@@ -288,13 +289,15 @@ function placeCursorOnClaudeRim() {
   const claudeRing = bar.ringEl('claude');
   if (!claudeRing) return;
   const stageRect = stageEl.getBoundingClientRect();
-  const ringRect = claudeRing.getBoundingClientRect();
+  // The transparent hit rect is the exact ring square; the group box also includes text line boxes.
+  const ringRect = claudeRing.querySelector('rect').getBoundingClientRect();
   // Arrow tip inside the SVG viewBox is at (5.5, 3.2) out of 32x32
   const tipOffsetX = (5.5 / 32) * 54;
   const tipOffsetY = (3.2 / 32) * 54;
-  // Place tip on the outer lower-right rim of the Claude ring, clear of digits and lock time
-  const targetX = ringRect.left - stageRect.left + ringRect.width * 0.94;
-  const targetY = ringRect.top - stageRect.top + ringRect.height * 0.78;
+  // Tip just under the Claude ring, right of centre: the arrow extends down and right from the tip,
+  // so it stays below every digit, lock time and padlock.
+  const targetX = ringRect.left - stageRect.left + ringRect.width * 0.78;
+  const targetY = ringRect.top - stageRect.top + ringRect.height * 1.04;
   cursorEl.style.transform = `translate(${(targetX - tipOffsetX).toFixed(2)}px, ${(targetY - tipOffsetY).toFixed(2)}px)`;
   cursorPlaced = true;
 }
