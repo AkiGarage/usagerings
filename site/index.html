@@ -1,0 +1,93 @@
+<!doctype html>
+<html lang="ja">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>UsageRings — AIサービスの残り使用量と戻る時刻が分かる macOS アプリ</title>
+<meta name="description" content="7つのAIサービスの残り使用量と、戻る時刻を、画面上のリングで見る macOS アプリです。">
+<meta name="color-scheme" content="dark">
+<link rel="icon" href="data:,">
+<link rel="stylesheet" href="usage-rings.css">
+<link rel="stylesheet" href="lp.css">
+<script type="module" src="lp.js"></script>
+</head>
+<body>
+<main>
+  <section class="stage" data-rings-stage aria-labelledby="title">
+    <div class="pin">
+      <div class="pin-inner">
+        <p class="brand">UsageRings</p>
+        <h1 id="title">あと何%使えるか、<wbr>いつ戻るか。</h1>
+        <p class="lead">7つのAIサービスの残り使用量を、<wbr>画面上のリングで見る macOS アプリ。</p>
+        <a class="button" href="https://github.com/AkiGarage/usagerings">GitHubで見る</a>
+        <div class="demo js-only">
+          <div class="bar-wrap"><div class="bar-host"></div><div class="hits"></div></div>
+          <ol class="names" aria-label="リングは左からこの順">
+            <li style="--c:#19B6E6">Codex</li>
+            <li style="--c:#D97757">Claude Code</li>
+            <li style="--c:#E0E0E0">Grok</li>
+            <li style="--c:#5B6CFF">GLM</li>
+            <li style="--c:#34A853">Antigravity<wbr> Gemini</li>
+            <li style="--c:#34A853">Antigravity<wbr> Claude/GPT</li>
+            <li style="--c:#4285F4">Gemini App</li>
+          </ol>
+          <div class="card-slot">
+            <p class="hint"><span>数字は残り%です。</span><span>下へスクロールすると<wbr>リングが満ちます。</span><span>リングを押すと<wbr>内訳が開きます。</span></p>
+            <div class="card-host" data-ring-card="" aria-live="polite"></div>
+          </div>
+        </div>
+        <p class="sample js-only"><span>画面の数値は見本です。</span><span>Claude A は、<wbr>アプリ内での1つ目の<wbr>Claude アカウントの呼び名です。</span></p>
+      </div>
+    </div>
+  </section>
+
+  <section class="block" aria-labelledby="lock-title">
+    <h2 id="lock-title">使い切ると、戻る時刻が出ます</h2>
+    <p>5時間枠や週の枠を使い切ったリングは、鍵のマークと戻る日時に変わります。<span class="js-only">下は Claude Code が5時間枠、Grok が週の枠を使い切った例です。</span></p>
+    <div class="lock-demo js-only">
+      <figure>
+        <div class="lock-bar"></div>
+        <figcaption>左から Codex、Claude Code、Grok</figcaption>
+      </figure>
+      <figure>
+        <div class="lock-card"></div>
+        <figcaption>Claude Code の内訳</figcaption>
+      </figure>
+    </div>
+  </section>
+
+  <section class="block" aria-labelledby="panel-title">
+    <h2 id="panel-title">一覧のパネルで分かること</h2>
+    <p>5時間枠と週の枠の残り%、戻るまでの時間、均等に使った場合と比べて多いか少ないかを、サービスごとに並べて確認できます。<span class="js-only">下は3サービスの例です。</span></p>
+    <div class="panel-host js-only"></div>
+    <p class="panel-note js-only">狭い画面では、各行の名前・残り%・戻る時刻の部分を表示しています。</p>
+  </section>
+
+  <section class="block" aria-labelledby="need-title">
+    <h2 id="need-title">使うのに必要なもの</h2>
+    <ul>
+      <li>macOS 14以降</li>
+      <li>CodexBar のインストール（使用量の読み取りに、CodexBar に入っているコマンドを使います）</li>
+      <li>表示したい各サービスへのログイン</li>
+    </ul>
+    <p>全体は約1分ごとに更新します。Gemini App は別の仕組みで、通常は約5分ごと、利用中は約1分ごとです。</p>
+    <p>UsageRings 独自のアカウントや、アクセス解析はありません。使用量を取得するための各サービスへの通信は行います。</p>
+  </section>
+
+  <section class="block" aria-labelledby="start-title">
+    <h2 id="start-title">始め方</h2>
+    <p>いまはソースからビルドして使います。配布用のアプリはまだ公開していません。</p>
+    <p>Swift 5.9以降を含む Xcode Command Line Tools と、ビルド時のインターネット接続が必要です。</p>
+<pre><code>git clone https://github.com/AkiGarage/usagerings.git
+cd usagerings
+swift build
+swift test
+./script/build_and_run.sh usagerings package
+./script/build_and_run.sh usagerings <span class="nowrap">package-verify</span></code></pre>
+    <p>できた <code>dist/UsageRings.app</code> を Applications フォルダに入れて開きます。</p>
+    <a class="button" href="https://github.com/AkiGarage/usagerings">GitHubで見る</a>
+    <p class="license">MIT License</p>
+  </section>
+</main>
+</body>
+</html>

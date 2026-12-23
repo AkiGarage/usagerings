@@ -1,0 +1,138 @@
+<!doctype html>
+<html lang="ja">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=1080, initial-scale=1" />
+  <title>UsageRings Demo</title>
+  <link rel="stylesheet" href="../usage-rings.css" />
+  <style>
+    * {
+      box-sizing: border-box;
+      margin: 0;
+      padding: 0;
+    }
+
+    html,
+    body {
+      width: 1080px;
+      height: 1440px;
+      overflow: hidden;
+      background: #0a0f1a;
+      color-scheme: dark;
+      font-family: -apple-system, BlinkMacSystemFont, system-ui, "Helvetica Neue", "Hiragino Sans", sans-serif;
+      -webkit-font-smoothing: antialiased;
+    }
+
+    .stage {
+      position: relative;
+      width: 1080px;
+      height: 1440px;
+      overflow: hidden;
+      /* Calm dark desktop backdrop so translucent glass reads with real depth */
+      background:
+        radial-gradient(960px 760px at 14% 12%, rgba(56, 98, 168, 0.34) 0%, rgba(24, 42, 74, 0.14) 52%, transparent 78%),
+        radial-gradient(820px 680px at 86% 78%, rgba(44, 68, 118, 0.28) 0%, rgba(16, 26, 46, 0.10) 56%, transparent 80%),
+        radial-gradient(640px 520px at 26% 86%, rgba(88, 62, 118, 0.16) 0%, transparent 72%),
+        linear-gradient(162deg, #0d1526 0%, #0b111e 48%, #090e18 100%);
+    }
+
+    /* Subtle dark ambient wave shape reminiscent of a macOS dark wallpaper */
+    .stage::before {
+      content: "";
+      position: absolute;
+      inset: -120px -160px;
+      background:
+        radial-gradient(700px 420px at 72% 30%, rgba(74, 128, 198, 0.14) 0%, transparent 70%),
+        radial-gradient(540px 360px at 30% 58%, rgba(132, 92, 168, 0.10) 0%, transparent 72%);
+      pointer-events: none;
+    }
+
+    .menubar {
+      position: absolute;
+      top: 0;
+      left: 0;
+      width: 1080px;
+      height: 112px;
+      display: flex;
+      align-items: center;
+      justify-content: flex-end;
+      padding-right: 44px;
+      background: rgba(16, 20, 29, 0.56);
+      -webkit-backdrop-filter: blur(44px) saturate(1.4);
+      backdrop-filter: blur(44px) saturate(1.4);
+      border-bottom: 1px solid rgba(255, 255, 255, 0.08);
+      z-index: 10;
+    }
+
+    .clock {
+      font-size: 50.4px;
+      font-weight: 500;
+      line-height: 1;
+      letter-spacing: -0.01em;
+      color: rgba(255, 255, 255, 0.92);
+      font-variant-numeric: tabular-nums;
+      user-select: none;
+    }
+
+    .bar-slot {
+      position: absolute;
+      top: 168px;
+      right: 44px;
+      pointer-events: none;
+    }
+
+    .card-slot {
+      position: absolute;
+      top: 286.8px;
+      right: 44px;
+      pointer-events: none;
+    }
+
+    /* Soft macOS window shadow around floating bar & detail card */
+    .bar-slot .ur-bar {
+      box-shadow:
+        0 18px 46px rgba(0, 0, 0, 0.42),
+        0 4px 14px rgba(0, 0, 0, 0.28);
+    }
+
+    .card-slot .ur-card {
+      box-shadow:
+        0 34px 86px rgba(0, 0, 0, 0.52),
+        0 10px 28px rgba(0, 0, 0, 0.34);
+    }
+
+    .cursor {
+      position: absolute;
+      top: 0;
+      left: 0;
+      width: 54px;
+      height: 54px;
+      pointer-events: none;
+      z-index: 30;
+      filter: drop-shadow(0 6px 10px rgba(0, 0, 0, 0.48));
+    }
+  </style>
+</head>
+<body>
+  <main class="stage" id="stage">
+    <header class="menubar">
+      <div class="clock" id="clock">13:41</div>
+    </header>
+
+    <div class="bar-slot" id="bar-slot"></div>
+    <div class="card-slot" id="card-slot"></div>
+
+    <svg class="cursor" id="cursor" viewBox="0 0 32 32" aria-hidden="true">
+      <path
+        d="M5.5 3.2 L5.5 25.4 L10.7 20.4 L14.4 28.4 L17.7 26.9 L14.0 19.0 L21.1 19.0 Z"
+        fill="#0b0c10"
+        stroke="#ffffff"
+        stroke-width="1.9"
+        stroke-linejoin="round"
+      />
+    </svg>
+  </main>
+
+  <script type="module" src="./demo.js"></script>
+</body>
+</html>
