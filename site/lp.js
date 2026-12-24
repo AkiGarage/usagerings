@@ -35,6 +35,9 @@ const names = $('.names'), slot = $('.card-slot'), cardHost = $('.card-host');
 const sample = $('.sample');
 const reduced = matchMedia('(prefers-reduced-motion: reduce)');
 const narrow = () => root.clientWidth < 800;
+// A hidden or collapsed frame reports a width of 0 or 1px, and every size below subtracts a margin of
+// up to 32px from it. The resize that follows draws again at the real width.
+const drawWidth = () => Math.max(32, root.clientWidth);
 const clamp = (v) => Math.min(1, Math.max(0, v));
 
 let bar, card, barScale, geometry;
@@ -129,8 +132,8 @@ function build() {
   pinInner.style.transform = '';
   sample.style.transform = '';
   pin.style.paddingBottom = '';
-  barScale = narrow() ? Math.min(1, (root.clientWidth - 12) / 536) : Math.min(1.7, (root.clientWidth - 48) / 536);
-  const cardScale = Math.min(1.2, (root.clientWidth - 32) / 280);
+  barScale = narrow() ? Math.min(1, (drawWidth() - 12) / 536) : Math.min(1.7, (drawWidth() - 48) / 536);
+  const cardScale = Math.min(1.2, (drawWidth() - 32) / 280);
   bar?.destroy();
   card?.destroy();
   bar = createBar(barHost, { scale: barScale, barZoom: 2.5, clearText: true });
@@ -225,6 +228,7 @@ function tick() {
 function onScroll() {
   if (reduced.matches) return;
   const travel = stage.offsetHeight - pin.offsetHeight;
+  if (!travel) return; // a hidden frame has no layout: 0 / 0 would stick in the springs as NaN
   const progress = clamp((parseFloat(pin.style.top || '0') - stage.getBoundingClientRect().top) / travel);
   updateShift(progress);
   const value = clamp(progress / 0.65);
@@ -275,10 +279,10 @@ let still = [];
 function drawStill() {
   still.forEach((part) => part.destroy());
   const lockBar = createBar($('.lock-bar'), {
-    providers: Object.keys(LOCKED), clearText: true, scale: narrow() ? Math.min(1.25, (root.clientWidth - 32) / 262) : 1.4, barZoom: 2.5,
+    providers: Object.keys(LOCKED), clearText: true, scale: narrow() ? Math.min(1.25, (drawWidth() - 32) / 262) : 1.4, barZoom: 2.5,
   });
   lockBar.update({ now: NOW, rings: LOCKED });
-  const lockCard = createDetailCard($('.lock-card'), { id: 'claude', scale: Math.min(1.2, (root.clientWidth - 32) / 280) });
+  const lockCard = createDetailCard($('.lock-card'), { id: 'claude', scale: Math.min(1.2, (drawWidth() - 32) / 280) });
   lockCard.update({ now: NOW, rings: LOCKED });
   const host = $('.panel-host');
   // Scales keep the smallest printed text at 11px or more.
@@ -289,7 +293,7 @@ function drawStill() {
     const svg = host.querySelector('svg');
     const cropW = 372;
     const cropH = svg.viewBox.baseVal.height - 73;
-    const displayW = Math.min(cropW, root.clientWidth - 16);
+    const displayW = Math.min(cropW, drawWidth() - 16);
     const displayH = Math.round(cropH * (displayW / cropW));
     svg.setAttribute('viewBox', `92 73 ${cropW} ${cropH}`);
     svg.setAttribute('width', displayW);
