@@ -75,6 +75,10 @@ pre {
   white-space: pre-wrap; overflow-wrap: break-word;
 }
 code { font-family: ui-monospace, "SF Mono", Menlo, monospace; }
+/* A wrapped command keeps an indent, so it does not read as a second command. */
+.cmd { display: block; padding-left: 2em; text-indent: -2em; }
+/* Not a block, so copying the commands adds no trailing newline (which would run the last one). */
+.cmd:last-child { display: inline-block; width: 100%; vertical-align: top; }
 .nowrap { white-space: nowrap; }
 .license { margin-top: 24px; font-size: 14px; }
 
@@ -90,6 +94,8 @@ code { font-family: ui-monospace, "SF Mono", Menlo, monospace; }
   .pin { padding-top: 24px; }
   .brand { margin-bottom: 4px; font-size: 17px; }
   .demo { margin-top: 24px; }
+  /* Before a card opens, the hint sits in the middle of the room reserved for it. */
+  .hint { position: relative; top: 50%; transform: translateY(-50%); margin-top: 0; margin-bottom: 0; }
   .names { display: grid; grid-template-columns: max-content max-content; justify-content: center; column-gap: 24px; text-align: left; }
   .panel-host { margin-left: calc(50% - var(--panel-half, 186px)); }
   .panel-note { display: block; }

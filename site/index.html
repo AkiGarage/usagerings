@@ -32,7 +32,7 @@
             <li style="--c:#4285F4">Gemini App</li>
           </ol>
           <div class="card-slot">
-            <p class="hint"><span>数字は残り%です。</span><span>下へスクロールすると<wbr>リングが満ちます。</span><span>リングを押すと<wbr>内訳が開きます。</span></p>
+            <p class="hint"><span>下へスクロールすると、</span><span>リングが満ちて<wbr>残り%が出ます。</span><span>リングを押すと<wbr>内訳が開きます。</span></p>
             <div class="card-host" data-ring-card="" aria-live="polite"></div>
           </div>
         </div>
@@ -78,12 +78,7 @@
     <h2 id="start-title">始め方</h2>
     <p>いまはソースからビルドして使います。配布用のアプリはまだ公開していません。</p>
     <p>Swift 5.9以降を含む Xcode Command Line Tools と、ビルド時のインターネット接続が必要です。</p>
-<pre><code>git clone https://github.com/AkiGarage/usagerings.git
-cd usagerings
-swift build
-swift test
-./script/build_and_run.sh usagerings package
-./script/build_and_run.sh usagerings <span class="nowrap">package-verify</span></code></pre>
+<pre><code><span class="cmd">git clone https://github.com/AkiGarage/usagerings.git</span><span class="cmd">cd usagerings</span><span class="cmd">swift build</span><span class="cmd">swift test</span><span class="cmd">./script/build_and_run.sh usagerings package</span><span class="cmd">./script/build_and_run.sh usagerings <span class="nowrap">package-verify</span></span></code></pre>
     <p>できた <code>dist/UsageRings.app</code> を Applications フォルダに入れて開きます。</p>
     <a class="button" href="https://github.com/AkiGarage/usagerings">GitHubで見る</a>
     <p class="license">MIT License</p>

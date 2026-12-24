@@ -211,9 +211,10 @@ function japanese(str) {
   return out;
 }
 
-function text(x, y, str, size, { weight = 400, color = COLOR.white, alpha = PRIMARY, anchor = 'start', squeeze = null, tracking = null } = {}) {
+function text(x, y, str, size, { weight = 400, color = COLOR.white, alpha = PRIMARY, anchor = 'start', squeeze = null, tracking = null, halo = null } = {}) {
   const fit = (squeeze ? ` textLength="${n(squeeze)}" lengthAdjust="spacingAndGlyphs"` : '')
-    + (tracking ? ` letter-spacing="${tracking}"` : '');
+    + (tracking ? ` letter-spacing="${tracking}"` : '')
+    + (halo ? ` stroke="${halo}" stroke-width="${n(size * 0.3)}" stroke-linejoin="round" paint-order="stroke"` : '');
   return `<text x="${n(x)}" y="${n(y)}" font-size="${n(size)}" font-weight="${weight}" fill="${color}" fill-opacity="${n(alpha)}" text-anchor="${anchor}"${fit}>${japanese(String(str))}</text>`;
 }
 
@@ -233,10 +234,14 @@ function arc(cx, cy, r, fraction, width, color, alpha) {
 }
 
 /** Padlock sized like SF Symbols `lock.fill` at font size `s`, centred on (cx, cy). */
-function lock(cx, cy, s, alpha) {
+function lock(cx, cy, s, alpha, halo) {
   const w = 0.7 * s, h = 0.95 * s, body = 0.53 * s, sw = 0.1 * s, r = 0.2 * s;
   const top = cy - h / 2, bodyTop = cy + h / 2 - body;
-  return `<g opacity="${n(alpha)}">`
+  // Opt-in knockout: a background-coloured margin that interrupts whatever lies underneath.
+  const under = halo ? `<g fill="${halo}" stroke="${halo}" stroke-linejoin="round">`
+    + `<path d="M ${n(cx - r)} ${n(bodyTop)} V ${n(top + sw / 2 + r)} A ${n(r)} ${n(r)} 0 0 1 ${n(cx + r)} ${n(top + sw / 2 + r)} V ${n(bodyTop)}" fill="none" stroke-width="${n(sw + 0.2 * s)}"/>`
+    + rect(cx - w / 2, bodyTop, w, body, 0.09 * s, halo, 1, `stroke-width="${n(0.2 * s)}"`) + '</g>' : '';
+  return under + `<g opacity="${n(alpha)}">`
     + `<path d="M ${n(cx - r)} ${n(bodyTop)} V ${n(top + sw / 2 + r)} A ${n(r)} ${n(r)} 0 0 1 ${n(cx + r)} ${n(top + sw / 2 + r)} V ${n(bodyTop)}" fill="none" stroke="#fff" stroke-width="${n(sw)}"/>`
     + rect(cx - w / 2, bodyTop, w, body, 0.09 * s, '#fff') + '</g>';
 }
@@ -263,7 +268,7 @@ function barLayout(count, barZoom = 1, menuBarHeight = 37) {
   return { width, height, d, left: (width - (count * (d + 5) - 5)) / 2, top: (height - d) / 2 };
 }
 
-function tabGauge(m, d, highlighted, lockStyle) {
+function tabGauge(m, d, highlighted, lockStyle, halo) {
   const blocked = !!m.block, c = d / 2;
   const outerW = Math.max(1.5, d * 0.095), innerW = Math.max(1.4, d * 0.08), gap = Math.max(0.7, d * 0.045);
   const showInner = !!m.inner && d >= 18, showGap = !!m.inner && d >= 12;
@@ -286,6 +291,7 @@ function tabGauge(m, d, highlighted, lockStyle) {
     svg += arc(c, c, innerR, shown(m, m.inner) / 100, innerW, ...(blocked ? [COLOR.white, grey] : paint(m.inner, 0.8)));
   }
   const low = (w) => w.left < 20;
+  let weeklyDigits = '';
   const timeOnly = blocked && lockStyle === 'time' && m.block.until !== Infinity;
   if (timeOnly) {
     // Opt-in (demo video): no date line, so the padlock and time stay readable on a phone.
@@ -293,13 +299,13 @@ function tabGauge(m, d, highlighted, lockStyle) {
     svg += lock(c, c - d * 0.05, d * 0.34, 0.88);
     svg += text(c, d * 0.95, clock(m.block.until), d * 0.3, { weight: 700, alpha: 0.95, anchor: 'middle', tracking: '-0.02em' });
   } else if (blocked) {
-    svg += lock(c, c - d * 0.2, d * 0.26, SECONDARY * 0.65);
+    svg += lock(c, c - d * 0.2, d * 0.26, SECONDARY * 0.65, halo);
     const size = Math.max(5, d * 0.22);
     const [date, time] = recoveryLines(m.block.until);
     // SwiftUI rounds the line box up and keeps about 0.2em + 0.8pt below the baseline.
     const second = d - d * 0.03 - (0.2 * size + 0.8), pitch = Math.ceil(1.19 * size) - d * 0.05;
-    svg += text(c, second - pitch, date, size, { weight: 600, alpha: SECONDARY, anchor: 'middle' });
-    svg += text(c, second, time, size, { weight: 600, alpha: SECONDARY, anchor: 'middle' });
+    svg += text(c, second - pitch, date, size, { weight: 600, alpha: SECONDARY, anchor: 'middle', halo });
+    svg += text(c, second, time, size, { weight: 600, alpha: SECONDARY, anchor: 'middle', halo });
   } else {
     // Sized for the full value so the digits do not change size while the ring is revealed.
     const str = m.outer ? String(Math.round(m.outer.left)) : '?';
@@ -312,11 +318,13 @@ function tabGauge(m, d, highlighted, lockStyle) {
     if (showGap) {
       const gapSize = Math.max(5.5, d * 0.27);
       const bottom = d + d * (showInner ? 0.03 : 0.12);
-      svg += text(c, bottom - (0.2 * gapSize + 0.8), Math.round(shown(m, m.inner)), gapSize, {
-        weight: 700, anchor: 'middle', ...(low(m.inner) ? { color: COLOR.lowText, alpha: 1 } : { alpha: SECONDARY }),
+      weeklyDigits = text(c, bottom - (0.2 * gapSize + 0.8), Math.round(shown(m, m.inner)), gapSize, {
+        weight: 700, anchor: 'middle', halo, ...(low(m.inner) ? { color: COLOR.lowText, alpha: 1 } : { alpha: SECONDARY }),
       });
     }
   }
+  // With the knockout the digits are painted after the outline, so their margin interrupts it.
+  if (!halo) svg += weeklyDigits;
   if (highlighted) {
     const w = Math.max(1, Math.max(2, d * 0.16) * 0.28);
     const stroke = blocked ? `stroke="#fff" stroke-opacity="${n(grey)}"` : `stroke="${m.def.color}" stroke-opacity="0.9"`;
@@ -324,6 +332,7 @@ function tabGauge(m, d, highlighted, lockStyle) {
     const open = timeOnly ? ' pathLength="360" stroke-dasharray="230 130" stroke-dashoffset="-155" stroke-linecap="round"' : '';
     svg += `<circle cx="${n(c)}" cy="${n(c)}" r="${n(c - w / 2)}" fill="none" ${stroke} stroke-width="${n(w)}"${open} style="filter:drop-shadow(0 0 1.5px color-mix(in srgb, ${m.def.color} 50%, transparent))"/>`;
   }
+  if (halo) svg += weeklyDigits;
   return svg;
 }
 
@@ -515,7 +524,7 @@ function rowContent(m, style, now, width) {
 
 const ICON = (body) => `<g fill="none" stroke="#fff" stroke-width="1.2" stroke-linecap="round" stroke-linejoin="round" opacity="${SECONDARY}">${body}</g>`;
 
-function panelHeader(state, now) {
+function panelHeader(state, now, legend) {
   const style = state.style ?? 'detail';
   const updated = parseTime(state.updatedAt, now) ?? now;
   let svg = text(16, 31, '残り使用量', 15, { weight: 600 });
@@ -542,13 +551,13 @@ function panelHeader(state, now) {
   svg += `<g fill="none" stroke="#fff" stroke-opacity="${PRIMARY}" stroke-width="1.3" stroke-linecap="round" stroke-linejoin="round">`
     + '<path d="M 266.5 55 Q 274 45.8 281.5 55 Q 274 64.2 266.5 55 Z"/><circle cx="274" cy="55" r="2.3"/><path d="M 329 53.6 L 332 56.6 L 335 53.6"/></g>';
   svg += text(289.5, 59.3, 'リング', 12.5, { weight: 500 });
-  svg += text(365.6, 58, '← 残りは右から減る／今日…', 8, { alpha: TERTIARY, squeeze: 97.7 });
+  if (legend) svg += text(365.6, 58, '← 残りは右から減る／今日…', 8, { alpha: TERTIARY, squeeze: 97.7 });
   return svg;
 }
 
-function panel(state, models, now) {
+function panel(state, models, now, legend) {
   const style = state.style ?? 'detail';
-  let y = 79, svg = panelHeader(state, now);
+  let y = 79, svg = panelHeader(state, now, legend);
   const rows = models.map((m, i) => {
     if (i) y += 6;
     const [content, contentHeight] = rowContent(m, style, now, 356);
@@ -595,8 +604,10 @@ const select = (providers) => (providers ? RINGS.filter((r) => providers.include
 /**
  * The collapsed ring bar. `lockStyle: 'time'` draws a locked ring as a large padlock and time only
  * (not the app's look); it falls back to the default when the unlock time is unknown.
+ * `knockout` (a background colour, off by default) interrupts arcs and outlines around the lock, its
+ * date and time, and the weekly digits.
  */
-export function createBar(el, { providers, scale = 1, barZoom = 1, menuBarHeight = 37, lockStyle } = {}) {
+export function createBar(el, { providers, scale = 1, barZoom = 1, menuBarHeight = 37, lockStyle, knockout = null } = {}) {
   const defs = select(providers);
   const layout = barLayout(defs.length, barZoom, menuBarHeight);
   const dom = mount(el, 'bar', scale);
@@ -614,7 +625,7 @@ export function createBar(el, { providers, scale = 1, barZoom = 1, menuBarHeight
         const g = rings.get(def.id);
         const m = model(def, state.rings?.[def.id], now);
         g.setAttribute('opacity', m.stale ? '0.55' : '1');
-        g.innerHTML = tabGauge(m, layout.d, state.highlight === def.id, lockStyle);
+        g.innerHTML = tabGauge(m, layout.d, state.highlight === def.id, lockStyle, knockout);
       }
     },
     ringEl: (id) => rings.get(id) ?? null,
@@ -641,7 +652,7 @@ export function createDetailCard(el, { id = 'claude', scale = 1 } = {}) {
 }
 
 /** The 残り使用量 panel. Header controls are drawn, not interactive. */
-export function createPanel(el, { providers, scale = 1 } = {}) {
+export function createPanel(el, { providers, scale = 1, headerLegend = true } = {}) {
   const defs = select(providers);
   const dom = mount(el, 'panel', scale);
   const header = dom.group();
@@ -655,7 +666,7 @@ export function createPanel(el, { providers, scale = 1 } = {}) {
   return {
     update(state) {
       const now = parseNow(state);
-      const out = panel(state, defs.map((def) => model(def, state.rings?.[def.id], now)), now);
+      const out = panel(state, defs.map((def) => model(def, state.rings?.[def.id], now)), now, headerLegend);
       dom.size(out.width, out.height);
       header.innerHTML = out.header;
       defs.forEach((def, i) => {

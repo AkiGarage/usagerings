@@ -25,6 +25,7 @@ const LOCKED = {
 const STAGGER = 60; // ms between neighbouring rings
 const OMEGA = 13; // critically damped spring, 1/s
 const DEFAULT_RING = 'claude';
+const KNOCKOUT = '#17191e'; // the bar glass over the page background
 
 const $ = (selector) => document.querySelector(selector);
 const root = document.documentElement;
@@ -32,6 +33,7 @@ root.classList.add('js');
 const stage = $('.stage'), pin = $('.pin'), pinInner = $('.pin-inner');
 const barHost = $('.bar-host'), hits = $('.hits');
 const names = $('.names'), slot = $('.card-slot'), cardHost = $('.card-host');
+const sample = $('.sample');
 const reduced = matchMedia('(prefers-reduced-motion: reduce)');
 const narrow = () => root.clientWidth < 800;
 const clamp = (v) => Math.min(1, Math.max(0, v));
@@ -89,21 +91,50 @@ function drawCard() {
 }
 
 function updateShift(progress) {
+  // The sample note stays put while the rest slides, so it is never pushed across the screen edge.
   if (reduced.matches || maxShift <= 0) {
     pinInner.style.transform = '';
+    sample.style.transform = '';
     return;
   }
   const y = (1 - clamp(progress / 0.75)) * maxShift;
   pinInner.style.transform = y > 0.5 ? `translate3d(0, ${y.toFixed(1)}px, 0)` : '';
+  sample.style.transform = y > 0.5 ? `translate3d(0, ${(-y).toFixed(1)}px, 0)` : '';
+}
+
+/** Vertical extents, from the pin's top, of everything a screen edge must not slice. */
+function solids(root) {
+  const top = pin.getBoundingClientRect().top;
+  const rects = [];
+  const walker = document.createTreeWalker(root, NodeFilter.SHOW_TEXT);
+  const range = document.createRange();
+  for (let node = walker.nextNode(); node; node = walker.nextNode()) {
+    if (!node.textContent.trim()) continue;
+    range.selectNodeContents(node);
+    rects.push(...range.getClientRects());
+  }
+  if (root === pinInner) rects.push($('.pin .button').getBoundingClientRect(), barHost.getBoundingClientRect());
+  return rects.filter((r) => r.height > 0).map((r) => [r.top - top, r.bottom - top]);
+}
+
+/** The first cut at or below `from` that falls between lines. */
+function cleanCut(from, lines) {
+  let cut = from;
+  for (const [a, b] of [...lines].sort((p, q) => p[0] - q[0])) {
+    if (a - 1 < cut && cut < b + 1) cut = b + 1;
+  }
+  return Math.ceil(cut);
 }
 
 function build() {
   pinInner.style.transform = '';
+  sample.style.transform = '';
+  pin.style.paddingBottom = '';
   barScale = narrow() ? Math.min(1, (root.clientWidth - 12) / 536) : Math.min(1.7, (root.clientWidth - 48) / 536);
   const cardScale = Math.min(1.2, (root.clientWidth - 32) / 280);
   bar?.destroy();
   card?.destroy();
-  bar = createBar(barHost, { scale: barScale, barZoom: 2.5 });
+  bar = createBar(barHost, { scale: barScale, barZoom: 2.5, knockout: KNOCKOUT });
   card = createDetailCard(cardHost, { id: DEFAULT_RING, scale: cardScale });
   drawBar();
 
@@ -121,16 +152,27 @@ function build() {
 
   // Reserve the tallest card so that switching rings never moves the page.
   let tallest = 0;
+  const cardLines = [];
   for (const ring of RINGS) {
     card.update({ now: NOW, rings: SAMPLE, card: ring.id });
     tallest = Math.max(tallest, cardHost.offsetHeight);
+    slot.style.height = `${tallest}px`;
+    cardLines.push(...solids(cardHost));
   }
   slot.style.height = `${tallest}px`;
   drawCard();
-  // On short screens pin the bottom of the block so the bar and card stay in view.
+  // On short screens pin the bottom of the block so the bar and card stay in view. The cut at the
+  // top edge moves down to the next gap between lines, with the same room added below.
+  let cut = Math.max(0, pin.offsetHeight - innerHeight);
+  if (cut > 0 && !reduced.matches) {
+    const clean = cleanCut(cut, [...solids(pinInner), ...cardLines]);
+    pin.style.paddingBottom = `${parseFloat(getComputedStyle(pin).paddingBottom) + clean - cut}px`;
+    cut = clean;
+  }
   pin.style.top = `${Math.min(0, innerHeight - pin.offsetHeight)}px`;
 
-  if (!reduced.matches) {
+  // A taller-than-screen pin does not slide: sliding would drag lines across the screen edges.
+  if (!reduced.matches && cut === 0) {
     const pinTopPad = parseFloat(getComputedStyle(pin).paddingTop) || 0;
     const innerTop = pinInner.getBoundingClientRect().top;
     const topEl = $('.brand') || $('#title');
@@ -234,14 +276,14 @@ let still = [];
 function drawStill() {
   still.forEach((part) => part.destroy());
   const lockBar = createBar($('.lock-bar'), {
-    providers: Object.keys(LOCKED), scale: narrow() ? Math.min(1.25, (root.clientWidth - 32) / 262) : 1.4, barZoom: 2.5,
+    providers: Object.keys(LOCKED), knockout: KNOCKOUT, scale: narrow() ? Math.min(1.25, (root.clientWidth - 32) / 262) : 1.4, barZoom: 2.5,
   });
   lockBar.update({ now: NOW, rings: LOCKED });
   const lockCard = createDetailCard($('.lock-card'), { id: 'claude', scale: Math.min(1.2, (root.clientWidth - 32) / 280) });
   lockCard.update({ now: NOW, rings: LOCKED });
   const host = $('.panel-host');
   // Scales keep the smallest printed text at 11px or more.
-  const panel = createPanel(host, { providers: ['codex', 'claude', 'glm'], scale: narrow() ? 1 : 1.4 });
+  const panel = createPanel(host, { providers: ['codex', 'claude', 'glm'], scale: narrow() ? 1 : 1.4, headerLegend: false });
   panel.update({ now: NOW, rings: SAMPLE });
   if (narrow()) {
     // The 480pt panel cannot fit a phone at a readable size: show the row text column only.
