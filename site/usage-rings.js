@@ -223,13 +223,13 @@ function rect(x, y, w, h, r, fill, alpha = 1, extra = '') {
 
 const capsule = (x, y, w, h, fill, alpha) => rect(x, y, w, h, Math.min(w, h) / 2, fill, alpha);
 
-/** 230° gauge arc open at the bottom, drawn clockwise from 155°. */
-function arc(cx, cy, r, fraction, width, color, alpha) {
+/** Gauge arc open at the bottom, drawn clockwise from `from`: 230° from 155° unless narrowed. */
+function arc(cx, cy, r, fraction, width, color, alpha, [from, span] = GAUGE) {
   const f = Math.min(1, Math.max(0, fraction));
   if (f <= 0) return '';
   const at = (deg) => `${n(cx + r * Math.cos((deg * Math.PI) / 180))} ${n(cy + r * Math.sin((deg * Math.PI) / 180))}`;
-  const sweep = 230 * f;
-  return `<path d="M ${at(155)} A ${n(r)} ${n(r)} 0 ${sweep > 180 ? 1 : 0} 1 ${at(155 + sweep)}" fill="none" stroke="${color}" stroke-opacity="${n(alpha)}" stroke-width="${n(width)}" stroke-linecap="round"/>`;
+  const sweep = span * f;
+  return `<path d="M ${at(from)} A ${n(r)} ${n(r)} 0 ${sweep > 180 ? 1 : 0} 1 ${at(from + sweep)}" fill="none" stroke="${color}" stroke-opacity="${n(alpha)}" stroke-width="${n(width)}" stroke-linecap="round"/>`;
 }
 
 /** Padlock sized like SF Symbols `lock.fill` at font size `s`, centred on (cx, cy). */
@@ -254,6 +254,9 @@ function advance(size) {
 
 // ---------------------------------------------------------------- ring bar (tab)
 
+// [start angle, sweep] in degrees.
+const GAUGE = [155, 230], NARROW_GAUGE = [165, 210];
+
 function barLayout(count, barZoom = 1, menuBarHeight = 37) {
   const zoom = Math.min(2.5, Math.max(0.6, barZoom));
   const usable = menuBarHeight - 1;
@@ -263,7 +266,7 @@ function barLayout(count, barZoom = 1, menuBarHeight = 37) {
   return { width, height, d, left: (width - (count * (d + 5) - 5)) / 2, top: (height - d) / 2 };
 }
 
-function tabGauge(m, d, highlighted, lockStyle, clearText) {
+function tabGauge(m, d, highlighted, lockStyle, clearText, openOutline) {
   const blocked = !!m.block, c = d / 2;
   const outerW = Math.max(1.5, d * 0.095), innerW = Math.max(1.4, d * 0.08), gap = Math.max(0.7, d * 0.045);
   const showInner = !!m.inner && d >= 18, showGap = !!m.inner && d >= 12;
@@ -276,18 +279,20 @@ function tabGauge(m, d, highlighted, lockStyle, clearText) {
     const t = tint(m.def.color, w);
     return t === COLOR.grok ? [COLOR.white, 0.88 * alpha] : [t, (t === m.def.color ? colorAlpha : 1) * alpha];
   };
+  const timeOnly = blocked && lockStyle === 'time' && m.block.until !== Infinity;
+  // The large time is wider than the gap between the arc ends, so those ends stop higher up.
+  const sweep = timeOnly ? NARROW_GAUGE : GAUGE;
   let svg = rect(0, 0, d, d, 0, '#000', 0);
   const outerR = c - outerW / 2;
-  svg += arc(c, c, outerR, 1, outerW, ...track);
-  if (m.outer) svg += arc(c, c, outerR, shown(m, m.outer) / 100, outerW, ...(blocked ? [COLOR.white, grey] : paint(m.outer, 1)));
+  svg += arc(c, c, outerR, 1, outerW, ...track, sweep);
+  if (m.outer) svg += arc(c, c, outerR, shown(m, m.outer) / 100, outerW, ...(blocked ? [COLOR.white, grey] : paint(m.outer, 1)), sweep);
   if (showInner && !(clearText && blocked)) {
     const innerR = c - (outerW + gap + innerW / 2);
-    svg += arc(c, c, innerR, 1, innerW, COLOR.white, blocked ? SECONDARY * 0.2 : PRIMARY * 0.1);
-    svg += arc(c, c, innerR, shown(m, m.inner) / 100, innerW, ...(blocked ? [COLOR.white, grey] : paint(m.inner, 0.8)));
+    svg += arc(c, c, innerR, 1, innerW, COLOR.white, blocked ? SECONDARY * 0.2 : PRIMARY * 0.1, sweep);
+    svg += arc(c, c, innerR, shown(m, m.inner) / 100, innerW, ...(blocked ? [COLOR.white, grey] : paint(m.inner, 0.8)), sweep);
   }
   const low = (w) => w.left < 20;
   let weeklyDigits = '';
-  const timeOnly = blocked && lockStyle === 'time' && m.block.until !== Infinity;
   if (timeOnly) {
     // Opt-in (demo video): no date line, so the padlock and time stay readable on a phone.
     // The baseline matches the weekly digit of the neighbouring rings.
@@ -322,9 +327,10 @@ function tabGauge(m, d, highlighted, lockStyle, clearText) {
   if (highlighted) {
     const w = Math.max(1, Math.max(2, d * 0.16) * 0.28);
     const stroke = blocked ? `stroke="#fff" stroke-opacity="${n(grey)}"` : `stroke="${m.def.color}" stroke-opacity="0.9"`;
-    // With the large time, or `clearText`, the outline is open at the bottom like the gauge (230° from 155°),
+    // With the large time, `openOutline` or `clearText`, the outline is open at the bottom like the gauge,
     // clear of the digits.
-    const open = timeOnly || clearText ? ' pathLength="360" stroke-dasharray="230 130" stroke-dashoffset="-155" stroke-linecap="round"' : '';
+    const [from, span] = sweep;
+    const open = timeOnly || openOutline || clearText ? ` pathLength="360" stroke-dasharray="${span} ${360 - span}" stroke-dashoffset="-${from}" stroke-linecap="round"` : '';
     svg += `<circle cx="${n(c)}" cy="${n(c)}" r="${n(c - w / 2)}" fill="none" ${stroke} stroke-width="${n(w)}"${open} style="filter:drop-shadow(0 0 1.5px color-mix(in srgb, ${m.def.color} 50%, transparent))"/>`;
   }
   return svg;
@@ -598,10 +604,11 @@ const select = (providers) => (providers ? RINGS.filter((r) => providers.include
 /**
  * The collapsed ring bar. `lockStyle: 'time'` draws a locked ring as a large padlock and time only
  * (not the app's look); it falls back to the default when the unlock time is unknown.
- * `clearText` (off by default, not the app's look) keeps lines off the text: the highlight outline is
- * open at the bottom, and a locked ring has no inner arc.
+ * The `time` lock also shortens the arc ends and opens the outline, clear of the time.
+ * `openOutline` (off by default, not the app's look) opens the highlight outline at the bottom.
+ * `clearText` (off by default, not the app's look) does the same and drops a locked ring's inner arc.
  */
-export function createBar(el, { providers, scale = 1, barZoom = 1, menuBarHeight = 37, lockStyle, clearText = false } = {}) {
+export function createBar(el, { providers, scale = 1, barZoom = 1, menuBarHeight = 37, lockStyle, clearText = false, openOutline = false } = {}) {
   const defs = select(providers);
   const layout = barLayout(defs.length, barZoom, menuBarHeight);
   const dom = mount(el, 'bar', scale);
@@ -619,7 +626,7 @@ export function createBar(el, { providers, scale = 1, barZoom = 1, menuBarHeight
         const g = rings.get(def.id);
         const m = model(def, state.rings?.[def.id], now);
         g.setAttribute('opacity', m.stale ? '0.55' : '1');
-        g.innerHTML = tabGauge(m, layout.d, state.highlight === def.id, lockStyle, clearText);
+        g.innerHTML = tabGauge(m, layout.d, state.highlight === def.id, lockStyle, clearText, openOutline);
       }
     },
     ringEl: (id) => rings.get(id) ?? null,

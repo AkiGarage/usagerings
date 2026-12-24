@@ -261,7 +261,7 @@ const cursorEl = document.getElementById('cursor');
 const stageEl = document.getElementById('stage');
 
 // barZoom 1.3 makes the bar 280pt wide, the same as the card.
-const bar = createBar(barSlotEl, { scale: SCALE, barZoom: 1.3, lockStyle: 'time' });
+const bar = createBar(barSlotEl, { scale: SCALE, barZoom: 1.3, lockStyle: 'time', openOutline: true });
 const card = createDetailCard(cardSlotEl, { id: 'claude', scale: SCALE });
 
 let cursorPlaced = false;
