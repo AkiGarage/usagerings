@@ -20,7 +20,7 @@
  * @typedef {Object} State
  * @property {string} now           Same formats as the reset times.
  * @property {Object<string, RingState>} rings  Keyed by ring id (see RINGS).
- * @property {?string=} highlight   Ring id to outline, as when the pointer is on it (bar only).
+ * @property {?string=} highlight   Ring id to mark, as when the pointer is on it (bar only).
  * @property {string=} card         Ring id shown by the detail card (overrides options.id).
  * @property {'detail'|'simple'=} style  Panel style; default 'detail'.
  * @property {string=} updatedAt    Panel header time; default `now`.
@@ -266,9 +266,28 @@ function barLayout(count, barZoom = 1, menuBarHeight = 37) {
   return { width, height, d, left: (width - (count * (d + 5) - 5)) / 2, top: (height - d) / 2 };
 }
 
-function tabGauge(m, d, highlighted, lockStyle, clearText, openOutline) {
+const ringStrokes = (d) => ({
+  outerW: Math.max(1.5, d * 0.095), innerW: Math.max(1.4, d * 0.08), gap: Math.max(0.7, d * 0.045),
+});
+
+/**
+ * Size and baseline of the number in the middle of a bar ring. `str` is what is drawn now: only a
+ * three-digit value is shrunk to fit, so one- and two-digit numbers share one size.
+ */
+export function ringDigits(d, str, hasInner) {
+  const { outerW, innerW, gap } = ringStrokes(d);
+  const showInner = hasInner && d >= 18, showGap = hasInner && d >= 12;
+  const textWidth = Math.max(1, d - 2 * (showInner ? outerW + gap + innerW : outerW));
+  const preferred = Math.max(6, d * (showInner ? 0.36 : showGap ? 0.38 : 0.42));
+  const size = preferred * Math.min(1, textWidth / (Math.max(2, str.length) * advance(preferred) * preferred + 0.5));
+  const centre = d / 2 - d * (showInner ? 0.06 : showGap ? 0.14 : 0.02);
+  return { size, y: centre + 0.367 * size };
+}
+
+/** `top` is the bar's space above and below the ring square. */
+function tabGauge(m, d, top, highlighted, lockStyle, clearText) {
   const blocked = !!m.block, c = d / 2;
-  const outerW = Math.max(1.5, d * 0.095), innerW = Math.max(1.4, d * 0.08), gap = Math.max(0.7, d * 0.045);
+  const { outerW, innerW, gap } = ringStrokes(d);
   const showInner = !!m.inner && d >= 18, showGap = !!m.inner && d >= 12;
   const grok = m.def.id === 'grok';
   const color = grok ? COLOR.white : m.def.color;
@@ -283,6 +302,9 @@ function tabGauge(m, d, highlighted, lockStyle, clearText, openOutline) {
   // The large time is wider than the gap between the arc ends, so those ends stop higher up.
   const sweep = timeOnly ? NARROW_GAUGE : GAUGE;
   let svg = rect(0, 0, d, d, 0, '#000', 0);
+  // Not the app's look (it draws a closed brand-coloured outline, which reads as a full ring here):
+  // a faint neutral backing, the bar's height and reaching 2pt into the 5pt spacing on each side.
+  if (highlighted) svg += rect(-2, 0.5 - top, d + 4, d + 2 * top - 1, d * 0.28, COLOR.white, 0.12);
   const outerR = c - outerW / 2;
   svg += arc(c, c, outerR, 1, outerW, ...track, sweep);
   if (m.outer) svg += arc(c, c, outerR, shown(m, m.outer) / 100, outerW, ...(blocked ? [COLOR.white, grey] : paint(m.outer, 1)), sweep);
@@ -307,14 +329,10 @@ function tabGauge(m, d, highlighted, lockStyle, clearText, openOutline) {
     svg += text(c, second - pitch, date, size, { weight: 600, alpha: SECONDARY, anchor: 'middle' });
     svg += text(c, second, time, size, { weight: 600, alpha: SECONDARY, anchor: 'middle' });
   } else {
-    // Sized for the full value so the digits do not change size while the ring is revealed.
-    const str = m.outer ? String(Math.round(m.outer.left)) : '?';
-    const textWidth = Math.max(1, d - 2 * (showInner ? outerW + gap + innerW : outerW));
-    const preferred = Math.max(6, d * (showInner ? 0.36 : showGap ? 0.38 : 0.42));
-    const size = preferred * Math.min(1, textWidth / (str.length * advance(preferred) * preferred + 0.5));
-    const centre = c - d * (showInner ? 0.06 : showGap ? 0.14 : 0.02);
+    const str = m.outer ? String(Math.round(shown(m, m.outer))) : '?';
+    const { size, y } = ringDigits(d, str, !!m.inner);
     const style = !m.outer ? { alpha: SECONDARY } : low(m.outer) ? { color: COLOR.lowText, alpha: 1 } : {};
-    svg += text(c, centre + 0.367 * size, m.outer ? Math.round(shown(m, m.outer)) : '?', size, { weight: 700, anchor: 'middle', tracking: '-0.02em', ...style });
+    svg += text(c, y, str, size, { weight: 700, anchor: 'middle', tracking: '-0.02em', ...style });
     if (showGap) {
       const gapSize = Math.max(5.5, d * 0.27);
       const bottom = d + d * (showInner ? 0.03 : 0.12);
@@ -323,17 +341,7 @@ function tabGauge(m, d, highlighted, lockStyle, clearText, openOutline) {
       });
     }
   }
-  svg += weeklyDigits;
-  if (highlighted) {
-    const w = Math.max(1, Math.max(2, d * 0.16) * 0.28);
-    const stroke = blocked ? `stroke="#fff" stroke-opacity="${n(grey)}"` : `stroke="${m.def.color}" stroke-opacity="0.9"`;
-    // With the large time, `openOutline` or `clearText`, the outline is open at the bottom like the gauge,
-    // clear of the digits.
-    const [from, span] = sweep;
-    const open = timeOnly || openOutline || clearText ? ` pathLength="360" stroke-dasharray="${span} ${360 - span}" stroke-dashoffset="-${from}" stroke-linecap="round"` : '';
-    svg += `<circle cx="${n(c)}" cy="${n(c)}" r="${n(c - w / 2)}" fill="none" ${stroke} stroke-width="${n(w)}"${open} style="filter:drop-shadow(0 0 1.5px color-mix(in srgb, ${m.def.color} 50%, transparent))"/>`;
-  }
-  return svg;
+  return svg + weeklyDigits;
 }
 
 // ---------------------------------------------------------------- shared pieces for card and panel
@@ -382,7 +390,7 @@ function paceBar(p, x, y, w, legend) {
   cy -= 2;
   if (legend) {
     cy += 2;
-    svg += text(x, cy + 10.3, '← 残りは右から減る／今日の枠も右→左へ', 10, { alpha: TERTIARY });
+    svg += text(x, cy + 10.3, '← 残りは右から減る／今日の枠も右→左へ', 10, { alpha: SECONDARY });
     cy += PACE_LEGEND;
   }
   return { svg, height: cy - y };
@@ -412,7 +420,7 @@ function card(m, now) {
     y += bar.height;
   });
   y += 12;
-  svg += text(x, y + 10.3, '切替：パネル上部の［表示］［基準］／タブを右クリック', 10, { alpha: TERTIARY });
+  svg += text(x, y + 10.3, '切替：パネル上部の［表示］［基準］／タブを右クリック', 10, { alpha: SECONDARY });
   y += 13 + 12;
   return { width: W, height: y, svg };
 }
@@ -604,11 +612,10 @@ const select = (providers) => (providers ? RINGS.filter((r) => providers.include
 /**
  * The collapsed ring bar. `lockStyle: 'time'` draws a locked ring as a large padlock and time only
  * (not the app's look); it falls back to the default when the unlock time is unknown.
- * The `time` lock also shortens the arc ends and opens the outline, clear of the time.
- * `openOutline` (off by default, not the app's look) opens the highlight outline at the bottom.
- * `clearText` (off by default, not the app's look) does the same and drops a locked ring's inner arc.
+ * The `time` lock also shortens the arc ends, clear of the time.
+ * `clearText` (off by default, not the app's look) drops a locked ring's inner arc.
  */
-export function createBar(el, { providers, scale = 1, barZoom = 1, menuBarHeight = 37, lockStyle, clearText = false, openOutline = false } = {}) {
+export function createBar(el, { providers, scale = 1, barZoom = 1, menuBarHeight = 37, lockStyle, clearText = false } = {}) {
   const defs = select(providers);
   const layout = barLayout(defs.length, barZoom, menuBarHeight);
   const dom = mount(el, 'bar', scale);
@@ -626,7 +633,7 @@ export function createBar(el, { providers, scale = 1, barZoom = 1, menuBarHeight
         const g = rings.get(def.id);
         const m = model(def, state.rings?.[def.id], now);
         g.setAttribute('opacity', m.stale ? '0.55' : '1');
-        g.innerHTML = tabGauge(m, layout.d, state.highlight === def.id, lockStyle, clearText, openOutline);
+        g.innerHTML = tabGauge(m, layout.d, layout.top, state.highlight === def.id, lockStyle, clearText);
       }
     },
     ringEl: (id) => rings.get(id) ?? null,

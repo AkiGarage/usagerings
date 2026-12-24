@@ -1,4 +1,4 @@
-import { createBar, createDetailCard } from '../usage-rings.js';
+import { createBar, createDetailCard, ringDigits } from '../usage-rings.js';
 
 const SCALE = 3.6;
 const DAY_ISO = '2026-05-12';
@@ -261,7 +261,7 @@ const cursorEl = document.getElementById('cursor');
 const stageEl = document.getElementById('stage');
 
 // barZoom 1.3 makes the bar 280pt wide, the same as the card.
-const bar = createBar(barSlotEl, { scale: SCALE, barZoom: 1.3, lockStyle: 'time', openOutline: true });
+const bar = createBar(barSlotEl, { scale: SCALE, barZoom: 1.3, lockStyle: 'time' });
 const card = createDetailCard(cardSlotEl, { id: 'claude', scale: SCALE });
 
 let cursorPlaced = false;
@@ -333,8 +333,8 @@ function applyClaudeRingRefill(refillPct) {
   const outerW = Math.max(1.5, d * 0.095);
   const outerR = c - outerW / 2;
 
-  // Update only the outer 5h arc path (stroke-opacity="1") and the first (5h) text glyph;
-  // inner weekly arc and weekly digit stay untouched at 62%.
+  // Update only the outer 5h arc path (stroke-opacity="1") and the first (5h) text glyph, resized
+  // for the digits now shown (only "100" is smaller); inner weekly arc and weekly digit stay untouched at 62%.
   const paths = claudeRing.querySelectorAll('path');
   for (const p of paths) {
     if (p.getAttribute('stroke-opacity') === '1') {
@@ -344,7 +344,11 @@ function applyClaudeRingRefill(refillPct) {
   }
   const firstText = claudeRing.querySelector('text');
   if (firstText) {
-    firstText.textContent = String(Math.round(refillPct));
+    const str = String(Math.round(refillPct));
+    const { size, y } = ringDigits(d, str, true);
+    firstText.textContent = str;
+    firstText.setAttribute('font-size', roundSvg(size));
+    firstText.setAttribute('y', roundSvg(y));
   }
 }
 
