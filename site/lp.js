@@ -25,7 +25,6 @@ const LOCKED = {
 const STAGGER = 60; // ms between neighbouring rings
 const OMEGA = 13; // critically damped spring, 1/s
 const DEFAULT_RING = 'claude';
-const KNOCKOUT = '#17191e'; // the bar glass over the page background
 
 const $ = (selector) => document.querySelector(selector);
 const root = document.documentElement;
@@ -134,7 +133,7 @@ function build() {
   const cardScale = Math.min(1.2, (root.clientWidth - 32) / 280);
   bar?.destroy();
   card?.destroy();
-  bar = createBar(barHost, { scale: barScale, barZoom: 2.5, knockout: KNOCKOUT });
+  bar = createBar(barHost, { scale: barScale, barZoom: 2.5, clearText: true });
   card = createDetailCard(cardHost, { id: DEFAULT_RING, scale: cardScale });
   drawBar();
 
@@ -276,7 +275,7 @@ let still = [];
 function drawStill() {
   still.forEach((part) => part.destroy());
   const lockBar = createBar($('.lock-bar'), {
-    providers: Object.keys(LOCKED), knockout: KNOCKOUT, scale: narrow() ? Math.min(1.25, (root.clientWidth - 32) / 262) : 1.4, barZoom: 2.5,
+    providers: Object.keys(LOCKED), clearText: true, scale: narrow() ? Math.min(1.25, (root.clientWidth - 32) / 262) : 1.4, barZoom: 2.5,
   });
   lockBar.update({ now: NOW, rings: LOCKED });
   const lockCard = createDetailCard($('.lock-card'), { id: 'claude', scale: Math.min(1.2, (root.clientWidth - 32) / 280) });

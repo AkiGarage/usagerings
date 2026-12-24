@@ -211,10 +211,9 @@ function japanese(str) {
   return out;
 }
 
-function text(x, y, str, size, { weight = 400, color = COLOR.white, alpha = PRIMARY, anchor = 'start', squeeze = null, tracking = null, halo = null } = {}) {
+function text(x, y, str, size, { weight = 400, color = COLOR.white, alpha = PRIMARY, anchor = 'start', squeeze = null, tracking = null } = {}) {
   const fit = (squeeze ? ` textLength="${n(squeeze)}" lengthAdjust="spacingAndGlyphs"` : '')
-    + (tracking ? ` letter-spacing="${tracking}"` : '')
-    + (halo ? ` stroke="${halo}" stroke-width="${n(size * 0.3)}" stroke-linejoin="round" paint-order="stroke"` : '');
+    + (tracking ? ` letter-spacing="${tracking}"` : '');
   return `<text x="${n(x)}" y="${n(y)}" font-size="${n(size)}" font-weight="${weight}" fill="${color}" fill-opacity="${n(alpha)}" text-anchor="${anchor}"${fit}>${japanese(String(str))}</text>`;
 }
 
@@ -234,14 +233,10 @@ function arc(cx, cy, r, fraction, width, color, alpha) {
 }
 
 /** Padlock sized like SF Symbols `lock.fill` at font size `s`, centred on (cx, cy). */
-function lock(cx, cy, s, alpha, halo) {
+function lock(cx, cy, s, alpha) {
   const w = 0.7 * s, h = 0.95 * s, body = 0.53 * s, sw = 0.1 * s, r = 0.2 * s;
   const top = cy - h / 2, bodyTop = cy + h / 2 - body;
-  // Opt-in knockout: a background-coloured margin that interrupts whatever lies underneath.
-  const under = halo ? `<g fill="${halo}" stroke="${halo}" stroke-linejoin="round">`
-    + `<path d="M ${n(cx - r)} ${n(bodyTop)} V ${n(top + sw / 2 + r)} A ${n(r)} ${n(r)} 0 0 1 ${n(cx + r)} ${n(top + sw / 2 + r)} V ${n(bodyTop)}" fill="none" stroke-width="${n(sw + 0.2 * s)}"/>`
-    + rect(cx - w / 2, bodyTop, w, body, 0.09 * s, halo, 1, `stroke-width="${n(0.2 * s)}"`) + '</g>' : '';
-  return under + `<g opacity="${n(alpha)}">`
+  return `<g opacity="${n(alpha)}">`
     + `<path d="M ${n(cx - r)} ${n(bodyTop)} V ${n(top + sw / 2 + r)} A ${n(r)} ${n(r)} 0 0 1 ${n(cx + r)} ${n(top + sw / 2 + r)} V ${n(bodyTop)}" fill="none" stroke="#fff" stroke-width="${n(sw)}"/>`
     + rect(cx - w / 2, bodyTop, w, body, 0.09 * s, '#fff') + '</g>';
 }
@@ -268,7 +263,7 @@ function barLayout(count, barZoom = 1, menuBarHeight = 37) {
   return { width, height, d, left: (width - (count * (d + 5) - 5)) / 2, top: (height - d) / 2 };
 }
 
-function tabGauge(m, d, highlighted, lockStyle, halo) {
+function tabGauge(m, d, highlighted, lockStyle, clearText) {
   const blocked = !!m.block, c = d / 2;
   const outerW = Math.max(1.5, d * 0.095), innerW = Math.max(1.4, d * 0.08), gap = Math.max(0.7, d * 0.045);
   const showInner = !!m.inner && d >= 18, showGap = !!m.inner && d >= 12;
@@ -285,7 +280,7 @@ function tabGauge(m, d, highlighted, lockStyle, halo) {
   const outerR = c - outerW / 2;
   svg += arc(c, c, outerR, 1, outerW, ...track);
   if (m.outer) svg += arc(c, c, outerR, shown(m, m.outer) / 100, outerW, ...(blocked ? [COLOR.white, grey] : paint(m.outer, 1)));
-  if (showInner) {
+  if (showInner && !(clearText && blocked)) {
     const innerR = c - (outerW + gap + innerW / 2);
     svg += arc(c, c, innerR, 1, innerW, COLOR.white, blocked ? SECONDARY * 0.2 : PRIMARY * 0.1);
     svg += arc(c, c, innerR, shown(m, m.inner) / 100, innerW, ...(blocked ? [COLOR.white, grey] : paint(m.inner, 0.8)));
@@ -299,13 +294,13 @@ function tabGauge(m, d, highlighted, lockStyle, halo) {
     svg += lock(c, c - d * 0.05, d * 0.34, 0.88);
     svg += text(c, d * 0.95, clock(m.block.until), d * 0.3, { weight: 700, alpha: 0.95, anchor: 'middle', tracking: '-0.02em' });
   } else if (blocked) {
-    svg += lock(c, c - d * 0.2, d * 0.26, SECONDARY * 0.65, halo);
+    svg += lock(c, c - d * 0.2, d * 0.26, SECONDARY * 0.65);
     const size = Math.max(5, d * 0.22);
     const [date, time] = recoveryLines(m.block.until);
     // SwiftUI rounds the line box up and keeps about 0.2em + 0.8pt below the baseline.
     const second = d - d * 0.03 - (0.2 * size + 0.8), pitch = Math.ceil(1.19 * size) - d * 0.05;
-    svg += text(c, second - pitch, date, size, { weight: 600, alpha: SECONDARY, anchor: 'middle', halo });
-    svg += text(c, second, time, size, { weight: 600, alpha: SECONDARY, anchor: 'middle', halo });
+    svg += text(c, second - pitch, date, size, { weight: 600, alpha: SECONDARY, anchor: 'middle' });
+    svg += text(c, second, time, size, { weight: 600, alpha: SECONDARY, anchor: 'middle' });
   } else {
     // Sized for the full value so the digits do not change size while the ring is revealed.
     const str = m.outer ? String(Math.round(m.outer.left)) : '?';
@@ -319,20 +314,19 @@ function tabGauge(m, d, highlighted, lockStyle, halo) {
       const gapSize = Math.max(5.5, d * 0.27);
       const bottom = d + d * (showInner ? 0.03 : 0.12);
       weeklyDigits = text(c, bottom - (0.2 * gapSize + 0.8), Math.round(shown(m, m.inner)), gapSize, {
-        weight: 700, anchor: 'middle', halo, ...(low(m.inner) ? { color: COLOR.lowText, alpha: 1 } : { alpha: SECONDARY }),
+        weight: 700, anchor: 'middle', ...(low(m.inner) ? { color: COLOR.lowText, alpha: 1 } : { alpha: SECONDARY }),
       });
     }
   }
-  // With the knockout the digits are painted after the outline, so their margin interrupts it.
-  if (!halo) svg += weeklyDigits;
+  svg += weeklyDigits;
   if (highlighted) {
     const w = Math.max(1, Math.max(2, d * 0.16) * 0.28);
     const stroke = blocked ? `stroke="#fff" stroke-opacity="${n(grey)}"` : `stroke="${m.def.color}" stroke-opacity="0.9"`;
-    // With the large time the outline is open at the bottom like the gauge (230° from 155°), clear of the digits.
-    const open = timeOnly ? ' pathLength="360" stroke-dasharray="230 130" stroke-dashoffset="-155" stroke-linecap="round"' : '';
+    // With the large time, or `clearText`, the outline is open at the bottom like the gauge (230° from 155°),
+    // clear of the digits.
+    const open = timeOnly || clearText ? ' pathLength="360" stroke-dasharray="230 130" stroke-dashoffset="-155" stroke-linecap="round"' : '';
     svg += `<circle cx="${n(c)}" cy="${n(c)}" r="${n(c - w / 2)}" fill="none" ${stroke} stroke-width="${n(w)}"${open} style="filter:drop-shadow(0 0 1.5px color-mix(in srgb, ${m.def.color} 50%, transparent))"/>`;
   }
-  if (halo) svg += weeklyDigits;
   return svg;
 }
 
@@ -604,10 +598,10 @@ const select = (providers) => (providers ? RINGS.filter((r) => providers.include
 /**
  * The collapsed ring bar. `lockStyle: 'time'` draws a locked ring as a large padlock and time only
  * (not the app's look); it falls back to the default when the unlock time is unknown.
- * `knockout` (a background colour, off by default) interrupts arcs and outlines around the lock, its
- * date and time, and the weekly digits.
+ * `clearText` (off by default, not the app's look) keeps lines off the text: the highlight outline is
+ * open at the bottom, and a locked ring has no inner arc.
  */
-export function createBar(el, { providers, scale = 1, barZoom = 1, menuBarHeight = 37, lockStyle, knockout = null } = {}) {
+export function createBar(el, { providers, scale = 1, barZoom = 1, menuBarHeight = 37, lockStyle, clearText = false } = {}) {
   const defs = select(providers);
   const layout = barLayout(defs.length, barZoom, menuBarHeight);
   const dom = mount(el, 'bar', scale);
@@ -625,7 +619,7 @@ export function createBar(el, { providers, scale = 1, barZoom = 1, menuBarHeight
         const g = rings.get(def.id);
         const m = model(def, state.rings?.[def.id], now);
         g.setAttribute('opacity', m.stale ? '0.55' : '1');
-        g.innerHTML = tabGauge(m, layout.d, state.highlight === def.id, lockStyle, knockout);
+        g.innerHTML = tabGauge(m, layout.d, state.highlight === def.id, lockStyle, clearText);
       }
     },
     ringEl: (id) => rings.get(id) ?? null,
