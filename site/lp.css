@@ -1,0 +1,106 @@
+*, *::before, *::after { box-sizing: border-box; }
+html { background: #15171c; color: #eceef2; }
+body {
+  margin: 0;
+  font-family: -apple-system, BlinkMacSystemFont, "Hiragino Sans", "Noto Sans JP", sans-serif;
+  font-size: 16px;
+  line-height: 1.7;
+  line-break: strict;
+}
+h1, h2, .lead { word-break: keep-all; overflow-wrap: anywhere; }
+h1 { margin: 0; font-size: clamp(27px, 4.4vw, 48px); line-height: 1.35; }
+h2 { margin: 0 0 12px; font-size: clamp(22px, 2.6vw, 30px); line-height: 1.4; }
+p { margin: 0 0 12px; color: #c3c6ce; }
+a:focus-visible, button:focus-visible { outline: 2px solid #fff; outline-offset: 2px; }
+
+.button {
+  display: inline-flex; align-items: center; justify-content: center;
+  min-height: 48px; padding: 0 28px; border-radius: 10px;
+  background: #eceef2; color: #15171c; font-weight: 700; text-decoration: none;
+}
+.button:hover { background: #fff; }
+
+html:not(.js) .js-only { display: none; }
+
+.pin { display: flex; flex-direction: column; align-items: center; padding: 40px 16px 16px; text-align: center; }
+.pin-inner { display: flex; flex-direction: column; align-items: center; width: 100%; }
+.brand { margin: 0 0 6px; font-size: 19px; font-weight: 700; line-height: 1.3; color: #eceef2; }
+.lead { margin: 8px 0 16px; }
+.demo { width: 100%; max-width: 1000px; margin-top: 36px; }
+.bar-wrap { position: relative; width: max-content; left: 50%; transform: translateX(-50%); }
+.bar-host { line-height: 0; }
+.hits button {
+  position: absolute; margin: 0; padding: 0; border: 0; border-radius: 999px;
+  background: transparent; cursor: pointer; -webkit-tap-highlight-color: transparent;
+}
+
+.names {
+  display: flex; flex-wrap: wrap; justify-content: center; gap: 2px 16px;
+  margin: 10px 0 0; padding: 0; list-style: none; font-size: 13px; line-height: 1.4; color: #c3c6ce;
+}
+.names li::before {
+  content: ""; display: inline-block; width: 7px; height: 7px; margin-right: 5px;
+  border-radius: 50%; background: var(--c); vertical-align: 1px;
+}
+.names li.on { color: #fff; font-weight: 700; }
+
+.card-slot { position: relative; margin-top: 12px; text-align: left; }
+.card-host { position: absolute; top: 0; left: 0; line-height: 0; visibility: hidden; }
+.card-host.open { visibility: visible; }
+.hint { max-width: 32em; margin: 8px auto 0; text-align: center; font-size: 14px; word-break: keep-all; overflow-wrap: anywhere; }
+.hint span { display: inline-block; }
+.card-slot.open .hint { visibility: hidden; }
+.sample { margin: 8px 0 0; font-size: 12px; color: #a4a8b2; word-break: keep-all; overflow-wrap: anywhere; }
+.sample span { display: inline-block; }
+
+/* The extra scroll distance exists only when the script runs and motion is allowed. */
+.scrolls .stage { height: calc(100vh + 160vh); }
+.scrolls .pin { position: sticky; top: 0; min-height: 100vh; min-height: 100svh; }
+
+.block { max-width: 760px; margin: 0 auto; padding: 72px 16px 0; }
+.block:last-child { padding-bottom: 96px; }
+.block ul { margin: 0 0 16px; padding-left: 1.3em; color: #c3c6ce; }
+
+.lock-demo { display: flex; flex-wrap: wrap; justify-content: center; align-items: center; gap: 32px; margin-top: 28px; }
+figure { margin: 0; text-align: center; }
+.lock-bar, .lock-card { line-height: 0; text-align: left; }
+figcaption { margin-top: 10px; font-size: 13px; color: #c3c6ce; }
+
+.panel-host { width: max-content; margin: 24px auto 12px; line-height: 0; }
+.panel-note { display: none; font-size: 13px; }
+
+pre {
+  margin: 0 0 12px; padding: 16px; border-radius: 10px; background: #0f1115;
+  border: 1px solid #2c3038; font-size: 13px; line-height: 1.8;
+  white-space: pre-wrap; overflow-wrap: break-word;
+}
+code { font-family: ui-monospace, "SF Mono", Menlo, monospace; }
+/* A wrapped command keeps an indent, so it does not read as a second command. */
+.cmd { display: block; padding-left: 2em; text-indent: -2em; }
+/* Not a block, so copying the commands adds no trailing newline (which would run the last one). */
+.cmd:last-child { display: inline-block; width: 100%; vertical-align: top; }
+.nowrap { white-space: nowrap; }
+.license { margin-top: 24px; font-size: 14px; }
+
+@media (min-width: 800px) {
+  /* Each name sits under its own ring; lp.js supplies the pitch and inset. */
+  .names.aligned {
+    display: grid; grid-template-columns: repeat(7, var(--pitch)); gap: 0;
+    width: max-content; margin-left: auto; margin-right: auto;
+  }
+  .names.aligned li::before { display: block; margin: 0 auto 4px; }
+}
+@media (max-width: 799px) {
+  .pin { padding-top: 24px; }
+  .brand { margin-bottom: 4px; font-size: 17px; }
+  .demo { margin-top: 24px; }
+  /* Before a card opens, the hint sits in the middle of the room reserved for it. */
+  .hint { position: relative; top: 50%; transform: translateY(-50%); margin-top: 0; margin-bottom: 0; }
+  .names { display: grid; grid-template-columns: max-content max-content; justify-content: center; column-gap: 24px; text-align: left; }
+  .panel-host { margin-left: calc(50% - var(--panel-half, 186px)); }
+  .panel-note { display: block; }
+  pre { padding: 14px 12px; font-size: 11.5px; }
+}
+@media (max-width: 380px) {
+  .names { column-gap: 12px; font-size: 12px; }
+}
