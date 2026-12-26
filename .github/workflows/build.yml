@@ -15,9 +15,28 @@ concurrency:
 
 jobs:
   lint:
-    runs-on: ubuntu-24.04
+    # Jobs run as the owner's user on a persistent host. The boundary is the repository
+    # setting that keeps fork PR workflows from running without maintainer approval;
+    # a fork PR could edit this condition, so it is only a second guard.
+    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: [self-hosted, linux, aki-linux]
     timeout-minutes: 10
     steps:
+      # Self-hosted aki-linux persists between jobs and runs as the owner's user:
+      # give each job its own HOME, git config, and temp files under RUNNER_TEMP
+      # (emptied by the runner for every job) and the hosted runners' umask.
+      - name: Isolate HOME, git config, and temp files in RUNNER_TEMP
+        shell: bash
+        run: |
+          mkdir -p "$RUNNER_TEMP/home" "$RUNNER_TEMP/tmp"
+          : > "$RUNNER_TEMP/gitconfig"
+          printf 'umask 022\n' > "$RUNNER_TEMP/ci-bash-env.sh"
+          {
+            echo "HOME=$RUNNER_TEMP/home"
+            echo "GIT_CONFIG_GLOBAL=$RUNNER_TEMP/gitconfig"
+            echo "TMPDIR=$RUNNER_TEMP/tmp"
+            echo "BASH_ENV=$RUNNER_TEMP/ci-bash-env.sh"
+          } >> "$GITHUB_ENV"
       - name: Checkout
         uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7
         with:
@@ -26,18 +45,46 @@ jobs:
         run: ./script/lint.sh && ./script/lint-selftest.sh
 
   swift:
-    runs-on: macos-26
+    # Jobs run as the owner's user on a persistent host. The boundary is the repository
+    # setting that keeps fork PR workflows from running without maintainer approval;
+    # a fork PR could edit this condition, so it is only a second guard.
+    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: [self-hosted, macOS, aki-air]
     timeout-minutes: 30
+    env:
+      TZ: Asia/Tokyo
     steps:
+      # Self-hosted aki-air runs as the owner's user: keep the owner's git config and
+      # temp files out of this job. HOME stays, as Xcode and SwiftPM caches need it.
+      - name: Isolate git config and temp files in RUNNER_TEMP
+        shell: bash
+        run: |
+          mkdir -p "$RUNNER_TEMP/tmp"
+          : > "$RUNNER_TEMP/gitconfig"
+          {
+            echo "GIT_CONFIG_GLOBAL=$RUNNER_TEMP/gitconfig"
+            echo "TMPDIR=$RUNNER_TEMP/tmp"
+          } >> "$GITHUB_ENV"
       - name: Checkout
         uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7
         with:
           persist-credentials: false
-      - name: Use Tokyo time zone
-        run: sudo systemsetup -settimezone Asia/Tokyo || sudo ln -sf /usr/share/zoneinfo/Asia/Tokyo /etc/localtime
       - name: Swift version
         run: swift --version
       - name: Build
         run: swift build
       - name: Test
-        run: swift test
+        shell: bash
+        run: |
+          set -o pipefail
+          swift test 2>&1 | tee "$RUNNER_TEMP/swift-tests.log"
+      - name: Fail if zero tests executed
+        shell: bash
+        run: |
+          count=$(grep -Eo 'Test run with [0-9]+ tests( in [0-9]+ suites?)? (passed|failed)|Executed [0-9]+ tests' \
+            "$RUNNER_TEMP/swift-tests.log" | sed -E 's/^(Test run with|Executed) ([0-9]+) tests.*/\2/' | sort -n | tail -1 || true)
+          echo "parsed executed test count: ${count:-none}"
+          if [ -z "$count" ] || [ "$count" -eq 0 ]; then
+            echo "::error::swift test executed 0 tests"
+            exit 1
+          fi
