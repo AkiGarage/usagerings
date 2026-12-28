@@ -117,6 +117,22 @@ final class MultiUsageStoreTests: XCTestCase {
         XCTAssertFalse(store.isRefreshing)
     }
 
+    func testIncompleteOutputAfterSuccessfulExitIsNotParsedOrRetried() async {
+        let state = RefreshState()
+        state.fail()
+        let runner: CodexUsageService.CommandRunner = { _ in
+            _ = state.shouldFail()
+            return .init(terminationStatus: 0, stdout: Data(Self.codex.utf8), stderr: Data(), timedOut: true)
+        }
+        let service = MultiUsageService(commandRunner: runner)
+        let snapshot = await service.fetchAll(disabled: Set(ProviderID.allCases.filter { $0 != .codex }))
+        XCTAssertEqual(state.failedAttempts, 1)
+        XCTAssertEqual(snapshot.sections.first?.failureReason, .timeout)
+        XCTAssertThrowsError(try CodexUsageService(commandRunner: runner).fetch()) { error in
+            guard case CodexUsageError.commandFailed = error else { return XCTFail("Expected a command failure") }
+        }
+    }
+
     func testTimeoutRetainsLastGoodRingAndOtherProviderUpdates() async throws {
         let state = RefreshState()
         let store = MultiUsageStore(service: MultiUsageService(commandRunner: { args in

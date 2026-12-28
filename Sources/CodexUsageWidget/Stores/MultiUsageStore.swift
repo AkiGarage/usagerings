@@ -2,7 +2,12 @@ import AppKit
 import Foundation
 
 /// A reset one provider announced (rounded up to the whole second).
-struct ResetKey: Hashable { let provider: ProviderID; let at: Date }
+struct ResetKey: Hashable {
+    enum Account: Hashable { case identified(AccountID), index(Int) }
+    let provider: ProviderID
+    let at: Date
+    var account: Account = .index(0)
+}
 
 /// Plans one refresh right after each reset a provider announced, plus a few spaced
 /// retries while the provider still echoes the passed reset or fails. Pure, for tests.
@@ -20,13 +25,19 @@ enum ResetRefreshPlanner {
     }
 
     /// Earliest fire across every pending reset; `attempts` holds every reset still in play.
-    static func next(attempts: [ResetKey: Attempts], now: Date) -> Date? {
-        attempts.compactMap { fireTime($0.key, $0.value, now: now) }.min()
+    static func next(attempts: [ResetKey: Attempts], now: Date, antigravityFloor: Date? = nil) -> Date? {
+        attempts.compactMap { key, done -> Date? in
+            guard let fire = fireTime(key, done, now: now) else { return nil }
+            return key.provider == .antigravity ? max(fire, antigravityFloor ?? fire) : fire
+        }.min()
     }
 
     /// Resets due at `now`: one targeted refresh serves all of them.
-    static func due(attempts: [ResetKey: Attempts], now: Date) -> Set<ResetKey> {
-        Set(attempts.filter { (fireTime($0.key, $0.value, now: now) ?? .distantFuture) <= now.addingTimeInterval(1) }.keys)
+    static func due(attempts: [ResetKey: Attempts], now: Date, antigravityFloor: Date? = nil) -> Set<ResetKey> {
+        Set(attempts.filter { key, done in
+            if key.provider == .antigravity, let antigravityFloor, now < antigravityFloor { return false }
+            return (fireTime(key, done, now: now) ?? .distantFuture) <= now
+        }.keys)
     }
 
     static func recordFire(_ keys: Set<ResetKey>, attempts: [ResetKey: Attempts], now: Date) -> [ResetKey: Attempts] {
@@ -40,34 +51,66 @@ enum ResetRefreshPlanner {
         return attempts
     }
 
+    private static func accountKey(_ account: ProviderAccount?, index: Int) -> ResetKey.Account {
+        account?.id.map { .identified($0) } ?? .index(index)
+    }
+
     static func resets(in section: ProviderSection) -> Set<ResetKey> {
-        Set(section.windows.compactMap { $0.resetAt.map {
-            ResetKey(provider: section.provider, at: Date(timeIntervalSince1970: $0.timeIntervalSince1970.rounded(.up)))
-        } })
+        Set(section.windows.compactMap { window in
+            guard let reset = window.resetAt else { return nil }
+            let index = window.accountIndex ?? 0
+            let account = section.accounts.first { $0.index == index }
+            return ResetKey(provider: section.provider,
+                            at: Date(timeIntervalSince1970: reset.timeIntervalSince1970.rounded(.up)),
+                            account: accountKey(account, index: index))
+        })
+    }
+
+    private static func healthy(_ account: ProviderAccount) -> Bool {
+        account.failureText == nil && account.failureReason == nil && !account.isStale
     }
 
     /// A reading that can settle a reset: fetched now, nothing failed or retained.
     static func isConclusive(_ section: ProviderSection) -> Bool {
         section.failureText == nil && section.failureReason == nil && !section.isStale && !section.windows.isEmpty
-            && !section.accounts.contains { $0.failureText != nil || $0.isStale }
+            && section.accounts.allSatisfy(healthy)
     }
 
-    /// Merge a fetch into the tracked resets. A conclusive reading for a provider replaces
-    /// its resets (a passed one it no longer echoes is done; one it still echoes keeps its
-    /// retry count). A failed or absent reading keeps them, so retries continue after a
-    /// transient failure. Untouched providers are left as they are.
+    /// Only fresh accounts can introduce or replace deadlines. Keep failed accounts' retry budgets.
     static func track(_ attempts: [ResetKey: Attempts], sections: [ProviderSection], fetched: Set<ProviderID>,
-                      skipped: Set<ProviderID>, now: Date) -> [ResetKey: Attempts] {
+                      skipped: Set<ProviderID>, now: Date, startedAt: Date? = nil) -> [ResetKey: Attempts] {
         // A reset more than a day old that a provider still echoes is not chased (same cutoff
         // on both sides, so pruning and re-adding can never loop).
         let cutoff = now.addingTimeInterval(-86_400)
         var attempts = attempts.filter { !skipped.contains($0.key.provider) && $0.key.at > cutoff }
         for section in sections where fetched.contains(section.provider) && !skipped.contains(section.provider) {
-            let seen = resets(in: section).filter { $0.at > cutoff }
-            if isConclusive(section) {
-                attempts = attempts.filter { $0.key.provider != section.provider || seen.contains($0.key) }
+            guard !section.isStale else { continue }
+            let complete = isConclusive(section)
+            let freshAccounts = Set(section.accounts.filter(healthy).map { accountKey($0, index: $0.index) })
+            guard complete || !freshAccounts.isEmpty else { continue }
+            var seen = resets(in: section).filter { $0.at > cutoff && (complete || freshAccounts.contains($0.account)) }
+            if section.provider == .codex {
+                // Keep the original anchor across noisy readings. Reserve exact matches first
+                // so two nearby windows cannot consume the same retry budget.
+                var available = Set(attempts.keys.filter { $0.provider == .codex }).subtracting(seen)
+                for key in seen.filter({ attempts[$0] == nil }).sorted(by: { $0.at < $1.at }) {
+                    func distance(_ old: ResetKey) -> TimeInterval { abs(old.at.timeIntervalSince(key.at)) }
+                    guard let old = available.filter({ $0.account == key.account }).min(by: {
+                        distance($0) == distance($1) ? $0.at < $1.at : distance($0) < distance($1)
+                    }), distance(old) <= 30 else { continue }
+                    seen.remove(key)
+                    seen.insert(old)
+                    available.remove(old)
+                }
             }
-            for key in seen where attempts[key] == nil { attempts[key] = Attempts() }
+            attempts = attempts.filter { key, _ in
+                key.provider != section.provider || seen.contains(key) || (!complete && !freshAccounts.contains(key.account))
+            }
+            // A first check due while the request was running still needs to fire.
+            // Ignore previously unknown echoes whose first check was already due at launch.
+            for key in seen where attempts[key] == nil && key.at.addingTimeInterval(offsets[0]) > (startedAt ?? now) {
+                attempts[key] = Attempts()
+            }
         }
         return attempts
     }
@@ -104,14 +147,25 @@ final class MultiUsageStore: ObservableObject {
     /// Per-instance so tests can shorten the HUD lifetime without affecting other stores.
     var opacityHUDDuration: TimeInterval = 1.2
     private var expiryTask: Task<Void, Never>?
-    private var resetTask: Task<Void, Never>?
+    private var cancelResetTimer: (() -> Void)?
+    private var resetTimerGeneration: UInt = 0
     private var resetAttempts: [ResetKey: ResetRefreshPlanner.Attempts] = [:]
     private var inFlightSkipped: Set<ProviderID> = []
-    private var queuedFullRefresh = false
+    private var queuedFullRefresh: AntigravityRefreshPolicy.Trigger?
+    private var antigravity = AntigravityRefreshPolicy()
+    private var isStopped = false
     private var stopGeneration: UInt = 0
     private var resetSchedulingEnabled = false
     private var wakeObservers: [NSObjectProtocol] = []
     /// Injected for tests.
+    var resetScheduler: (TimeInterval, @escaping @MainActor () -> Void) -> (() -> Void) = { delay, fire in
+        let task = Task { @MainActor in
+            try? await Task.sleep(for: .seconds(delay), tolerance: .milliseconds(500))
+            guard !Task.isCancelled else { return }
+            fire()
+        }
+        return { task.cancel() }
+    }
     var resetClock: () -> Date = { Date() }
     /// Gemini app quota: read from Aki's open Chrome usage tab on its own activity schedule,
     /// never by the regular or reset refresh (those make no Gemini request at all).
@@ -148,6 +202,7 @@ final class MultiUsageStore: ObservableObject {
     }
 
     func start() {
+        isStopped = false
         resetSchedulingEnabled = true
         if geminiMonitor == nil, case .live = dataSource, preferences != nil, NSClassFromString("XCTestCase") == nil {
             let monitor = GeminiAppUsageMonitor()
@@ -157,13 +212,13 @@ final class MultiUsageStore: ObservableObject {
         }
         geminiMonitor?.start()
         startClaudeLiveUpdates()
-        refresh()
+        refresh(trigger: .periodic)
         refreshTask?.cancel()
         refreshTask = Task { @MainActor [weak self] in
             while !Task.isCancelled {
                 try? await Task.sleep(for: .seconds(Self.refreshInterval), tolerance: .seconds(5))
                 guard !Task.isCancelled else { return }
-                self?.refresh()
+                self?.refresh(trigger: .periodic)
             }
         }
         observeWakeAndClock()
@@ -174,8 +229,12 @@ final class MultiUsageStore: ObservableObject {
     /// waiting for the 60 s global refresh loop.
     private func startClaudeLiveUpdates() {
         guard case let .live(service, _) = dataSource, let claudeCLI = service.claudeUsage else { return }
+        let generation = stopGeneration
         claudeCLI.setOnChange { [weak self] in
-            Task { @MainActor in self?.applyClaudeUpdate() }
+            Task { @MainActor in
+                guard let self, generation == self.stopGeneration else { return }
+                self.applyClaudeUpdate()
+            }
         }
         claudeActivityTask?.cancel()
         guard NSClassFromString("XCTestCase") == nil else { return }
@@ -227,6 +286,10 @@ final class MultiUsageStore: ObservableObject {
         if let preferences {
             widgetFeed.offer(merged, preferences: preferences, targets: [.claude], partial: true)
         }
+        // A background probe can announce a reset before the next periodic fetch.
+        resetAttempts = ResetRefreshPlanner.track(resetAttempts, sections: merged.sections, fetched: [.claude],
+                                                  skipped: [], now: resetClock())
+        scheduleResetRefresh()
     }
 
     /// Sleep/wake and clock changes invalidate sleeping timers: re-plan from wall time.
@@ -234,8 +297,9 @@ final class MultiUsageStore: ObservableObject {
         guard wakeObservers.isEmpty else { return }
         let replan: @Sendable (Notification) -> Void = { [weak self] _ in
             Task { @MainActor in
-                self?.scheduleResetRefresh()
-                self?.geminiMonitor?.handleWakeOrResume()
+                guard let self, !self.isStopped else { return }
+                self.scheduleResetRefresh()
+                self.geminiMonitor?.handleWakeOrResume()
             }
         }
         wakeObservers = [
@@ -246,7 +310,11 @@ final class MultiUsageStore: ObservableObject {
 
     func attachGeminiMonitor(_ monitor: GeminiAppUsageMonitor) {
         geminiMonitor = monitor
-        monitor.onChange = { [weak self] section in self?.applyGemini(section) }
+        monitor.onChange = { [weak self] section in
+            // A read already running when stop() was called may still finish.
+            guard let self, !self.isStopped else { return }
+            self.applyGemini(section)
+        }
     }
 
     /// Swap in the Gemini section without touching any other provider.
@@ -269,8 +337,9 @@ final class MultiUsageStore: ObservableObject {
     }
 
     func stop() {
+        isStopped = true
         stopGeneration &+= 1
-        queuedFullRefresh = false
+        queuedFullRefresh = nil
         // Keep the in-flight slot occupied until its CLI fetch actually finishes.
         geminiMonitor?.stop()
         widgetFeed.cancelGeminiExpiry()
@@ -284,8 +353,7 @@ final class MultiUsageStore: ObservableObject {
         expiryTask?.cancel()
         expiryTask = nil
         resetSchedulingEnabled = false
-        resetTask?.cancel()
-        resetTask = nil
+        invalidateResetTimer()
         for observer in wakeObservers {
             NSWorkspace.shared.notificationCenter.removeObserver(observer)
             NotificationCenter.default.removeObserver(observer)
@@ -293,34 +361,40 @@ final class MultiUsageStore: ObservableObject {
         wakeObservers = []
     }
 
+    private func invalidateResetTimer() {
+        resetTimerGeneration &+= 1
+        cancelResetTimer?()
+        cancelResetTimer = nil
+    }
+
     /// One targeted refresh just after the earliest announced reset (no tighter global polling).
     /// A reset that comes due while a fetch is in flight is not consumed: its attempt is
     /// recorded only when a refresh actually starts, so apply() re-plans it at once
     /// unless that in-flight result already settled it.
     func scheduleResetRefresh() {
-        resetTask?.cancel()
-        resetTask = nil
-        guard resetSchedulingEnabled, case .live = dataSource,
-              let fire = ResetRefreshPlanner.next(attempts: resetAttempts, now: resetClock()) else { return }
-        resetTask = Task { @MainActor [weak self] in
-            let delay = max(0, fire.timeIntervalSince(self?.resetClock() ?? fire))
-            try? await Task.sleep(for: .seconds(delay), tolerance: .milliseconds(500))
-            guard !Task.isCancelled, let self else { return }
-            self.resetTask = nil
-            guard !self.isRefreshing else { return } // queued: apply() re-plans
+        invalidateResetTimer()
+        guard resetSchedulingEnabled, !isRefreshing, case .live = dataSource,
+              let fire = ResetRefreshPlanner.next(attempts: resetAttempts, now: resetClock(),
+                                                  antigravityFloor: antigravity.nextFetchDate(trigger: .reset)) else { return }
+        let generation = resetTimerGeneration
+        cancelResetTimer = resetScheduler(max(0, fire.timeIntervalSince(resetClock()))) { [weak self] in
+            guard let self, self.resetSchedulingEnabled, generation == self.resetTimerGeneration else { return }
+            self.invalidateResetTimer()
+            guard !self.isRefreshing else { return } // apply() re-plans without consuming the reset
             let now = self.resetClock()
-            let due = ResetRefreshPlanner.due(attempts: self.resetAttempts, now: now)
+            let due = ResetRefreshPlanner.due(attempts: self.resetAttempts, now: now,
+                                              antigravityFloor: self.antigravity.nextFetchDate(trigger: .reset))
             guard !due.isEmpty else { self.scheduleResetRefresh(); return }
             self.resetAttempts = ResetRefreshPlanner.recordFire(due, attempts: self.resetAttempts, now: now)
-            self.refresh(only: Set(due.map(\.provider)))
+            self.refresh(only: Set(due.map(\.provider)), trigger: .reset)
         }
     }
 
     /// `only`: fetch just these providers and keep every other section as it is,
     /// so a reset of one service costs no request to the others (Antigravity included).
-    func refresh(only targets: Set<ProviderID>? = nil) {
+    func refresh(only targets: Set<ProviderID>? = nil, trigger: AntigravityRefreshPolicy.Trigger = .manual) {
         guard !isRefreshing else {
-            if targets == nil { queuedFullRefresh = true }
+            if targets == nil, queuedFullRefresh != .manual { queuedFullRefresh = trigger }
             return
         }
         switch dataSource {
@@ -338,7 +412,11 @@ final class MultiUsageStore: ObservableObject {
             }
             let others = targets.map { Set(ProviderID.allCases).subtracting($0) } ?? []
             inFlightSkipped = skip
-            let disabled = skip.union(others)
+            var disabled = skip.union(others)
+            let started = resetClock()
+            let deferred = !disabled.contains(.antigravity) && !antigravity.shouldFetch(now: started, trigger: trigger)
+            if deferred { disabled.insert(.antigravity) }
+            if !disabled.contains(.antigravity) { antigravity.recordAttempt(at: started) }
             let fetchedTargets = Set(ProviderID.allCases).subtracting(disabled)
             let cloudDataComplete = disabled.isDisjoint(with: [.codex, .claude, .grok])
             // Profile notices and CLI windows must use the same slot order throughout this fetch.
@@ -352,8 +430,12 @@ final class MultiUsageStore: ObservableObject {
                     self.refreshIfQueued()
                     return
                 }
-                self.apply(snapshot, targets: fetchedTargets, partial: targets != nil,
-                           cloudDataComplete: cloudDataComplete, claudeAccounts: claudeAccounts)
+                if fetchedTargets.contains(.antigravity) {
+                    let section = snapshot.sections.first { $0.provider == .antigravity }
+                    self.antigravity.recordResult(success: section.map(ResetRefreshPlanner.isConclusive) ?? false)
+                }
+                self.apply(snapshot, targets: fetchedTargets, partial: targets != nil, deferredAntigravity: deferred,
+                           startedAt: started, cloudDataComplete: cloudDataComplete, claudeAccounts: claudeAccounts)
             }
         }
     }
@@ -372,6 +454,7 @@ final class MultiUsageStore: ObservableObject {
     }
 
     func apply(_ fetched: MultiUsageSnapshot, targets: Set<ProviderID>, partial: Bool = false,
+               deferredAntigravity: Bool = false, startedAt: Date? = nil,
                cloudDataComplete: Bool = true, claudeAccounts: [ClaudeCLIAccount]? = nil) {
         // The CLI may have finished while fetchAll was awaiting other providers.
         var snapshot = fetched
@@ -389,13 +472,27 @@ final class MultiUsageStore: ObservableObject {
         snapshot = Self.withGemini(geminiMonitor?.section ?? rawSnapshot?.sections.first { $0.provider == .gemini }, in: snapshot)
         preferences?.reconcileAccounts(in: snapshot)
         preferences?.reconcileProviders(in: snapshot)
+        // A scheduled pause is neither a failed observation nor a user opt-out.
+        if deferredAntigravity, !partial {
+            let kept = rawSnapshot?.sections.first {
+                $0.provider == .antigravity && $0.failureText != MultiUsageService.hiddenText
+            }
+            if kept == nil { antigravity.valueWasDropped() }
+            let previous = kept ?? ProviderSection(provider: .antigravity, windows: [], stats: [], failureText: "次の取得を待っています")
+            snapshot = MultiUsageSnapshot(sections: snapshot.sections.map { $0.provider == .antigravity ? previous : $0 },
+                                          codexSnapshot: snapshot.codexSnapshot, updatedAt: snapshot.updatedAt,
+                                          hiddenProviders: snapshot.hiddenProviders)
+        }
         var displaySnapshot = Self.retainingStaleValues(in: snapshot, previous: rawSnapshot, now: Date())
         // Gemini keeps its own observation times and stale marking.
         displaySnapshot = Self.withGemini(snapshot.sections.first { $0.provider == .gemini }, in: displaySnapshot)
         rawSnapshot = displaySnapshot
         if targets.contains(.claude) { updateClaudeChoice(from: snapshot, now: Date()) }
         self.snapshot = visible(displaySnapshot)
-        if let preferences { widgetFeed.offer(snapshot, preferences: preferences, targets: targets, partial: partial) }
+        if let preferences {
+            widgetFeed.offer(snapshot, preferences: preferences, targets: targets, partial: partial,
+                             deferredAntigravity: deferredAntigravity)
+        }
         if preferences?.cloudSyncEnabled == true, preferences?.cloudSyncStopping == false {
             // The sender gets the fresh observation (not retained stale values).
             if cloudDataComplete { cloudSender?.offer(snapshot) } else if !partial { refresh() }
@@ -407,16 +504,16 @@ final class MultiUsageStore: ObservableObject {
             publish(codexSnapshot)
         }
         resetAttempts = ResetRefreshPlanner.track(resetAttempts, sections: snapshot.sections, fetched: targets,
-                                                  skipped: inFlightSkipped.union([.gemini]), now: resetClock())
-        scheduleResetRefresh()
+                                                  skipped: inFlightSkipped.union([.gemini]), now: resetClock(), startedAt: startedAt)
         isRefreshing = false
         refreshIfQueued()
+        scheduleResetRefresh()
     }
 
     private func refreshIfQueued() {
-        guard queuedFullRefresh else { return }
-        queuedFullRefresh = false
-        refresh()
+        guard let trigger = queuedFullRefresh else { return }
+        queuedFullRefresh = nil
+        refresh(trigger: trigger)
     }
 
     /// Keep display data only; decisions and the published Codex snapshot use the fresh result.
@@ -493,7 +590,7 @@ final class MultiUsageStore: ObservableObject {
             self.rawSnapshot = expired
             self.snapshot = self.visible(expired)
             self.scheduleExpiry()
-            if blockExpired { self.refresh() }
+            if blockExpired { self.refresh(trigger: .periodic) }
         }
     }
 

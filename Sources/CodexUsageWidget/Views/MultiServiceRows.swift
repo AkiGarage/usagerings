@@ -67,6 +67,11 @@ struct ServiceRowModel: Identifiable {
     var inner: UsageLimit? { five != nil ? week : nil }
     var remainingExtras: [UsageLimit] { five == nil && week == nil ? Array(extras.dropFirst()) : extras }
 
+    /// Match the visible window label; raw limit titles can contain hidden account identifiers.
+    func windowAccessibility(label: String, limit: UsageLimit?, blocked: Bool = false) -> UsageAccessibility.Reading {
+        UsageAccessibility.window(provider: name, title: label, limit: limit, blocked: blocked)
+    }
+
     /// Pace bars for the weekly window and any weekly extras (e.g. Antigravity groups).
     /// 5h detail bars (first) then weekly ones, for 詳細 mode.
     func detailPaces(now: Date) -> [WeeklyPace] {
@@ -82,7 +87,7 @@ struct ServiceRowModel: Identifiable {
     static func multiLabel(_ kind: String, _ title: String) -> String {
         let short = ServiceRowModel.shortLabel(title)
         if !short.hasPrefix(kind) { return kind + " " + short }
-        return short == kind ? title : short
+        return short == kind && accountPrefix(title) == nil ? title : short
     }
 
     enum Kind { case five, week, other }
@@ -445,6 +450,7 @@ struct ServiceRowView: View {
     var body: some View {
         HStack(alignment: .center, spacing: 12) {
             G1Gauge(row: row)
+                .accessibilityHidden(true)
             VStack(alignment: .leading, spacing: 2) {
                 HStack(spacing: 5) {
                     if row.isBlocked {
@@ -469,11 +475,18 @@ struct ServiceRowView: View {
                     VStack(alignment: .leading, spacing: 10) {
                         ForEach(Array(row.detailPaces(now: Date()).enumerated()), id: \.offset) { _, pace in
                             WeeklyPaceBar(pace: pace, blocked: row.isLockedOut(pace))
+                                .accessibilityLabel("\(row.name), \(pace.label)")
                         }
                         ForEach(Array(detailOthers.enumerated()), id: \.offset) { _, limit in
-                            DetailLimitRow(label: ServiceRowModel.shortLabel(limit.title), leftPercent: limit.clampedLeftPercent,
-                                           tint: row.isLockedOut(limit) ? Color.secondary.opacity(0.45) : GaugeStyle.tint(row.color, limit), caption: "リセット \(limit.shortReset)",
-                                           blocked: row.isLockedOut(limit))
+                            let label = ServiceRowModel.shortLabel(limit.title)
+                            let blocked = row.isLockedOut(limit)
+                            let reading = row.windowAccessibility(label: label, limit: limit, blocked: blocked)
+                            DetailLimitRow(label: label, leftPercent: limit.clampedLeftPercent,
+                                           tint: blocked ? Color.secondary.opacity(0.45) : GaugeStyle.tint(row.color, limit),
+                                           caption: "リセット \(limit.shortReset)", blocked: blocked)
+                                .accessibilityLabel(reading.label)
+                                .accessibilityValue(reading.value)
+                                .focusable()
                         }
                     }
                     .padding(.top, 4)
@@ -531,7 +544,8 @@ struct ServiceRowView: View {
         .background(RoundedRectangle(cornerRadius: 10, style: .continuous).fill(Self.cardFill)
             .shadow(color: .black.opacity(0.22), radius: 2, y: 1))
         .overlay(RoundedRectangle(cornerRadius: 10, style: .continuous).strokeBorder(Color.primary.opacity(0.12), lineWidth: 0.5))
-        .accessibilityElement(children: .combine)
+        .accessibilityElement(children: .contain)
+        .accessibilityLabel(row.name)
     }
 
     /// Windows that are neither 5h nor weekly (lead window first), shown as full-width bars in 詳細.
@@ -542,7 +556,9 @@ struct ServiceRowView: View {
 
     /// シンプル: dot | label | bar (same flexible width on every line of every provider) | value | reset.
     private func simpleLine(label: String, limit: UsageLimit?, outer: Bool, dot: Bool) -> some View {
-        HStack(spacing: 8) {
+        let reading = row.windowAccessibility(label: label, limit: limit,
+                                               blocked: limit.map { row.isLockedOut($0) } ?? false)
+        return HStack(spacing: 8) {
             Group {
                 if dot {
                     Circle().strokeBorder(row.color.opacity(outer ? 1 : 0.6), lineWidth: outer ? 3 : 1.8)
@@ -566,6 +582,10 @@ struct ServiceRowView: View {
                 Spacer(minLength: 0)
             }
         }
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel(reading.label)
+        .accessibilityValue(reading.value)
+        .focusable()
     }
 
     private func valueLine(label: String, limit: UsageLimit, outer: Bool) -> some View {

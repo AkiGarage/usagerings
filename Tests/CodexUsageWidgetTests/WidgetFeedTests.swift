@@ -63,6 +63,7 @@ final class WidgetFeedTests: XCTestCase {
 
         """)
         XCTAssertEqual(WidgetFeed.csv(feed.update(before, targets: [.codex], partial: true)), csv)
+        XCTAssertEqual(WidgetFeed.csv(feed.update(before, targets: [.codex], partial: false, deferredAntigravity: true)), csv)
         let cachedJSON = json.replacingOccurrences(of: #""provider":"#, with: #""source":"offline","provider":"#)
         let cached = try MultiProviderParser.parse(Data(cachedJSON.utf8), provider: .antigravity, now: date)
         let cachedBatch = MultiUsageSnapshot(sections: [cached], codexSnapshot: nil, updatedAt: date)

@@ -357,8 +357,9 @@ struct MultiUsageService: Sendable {
                             environment: environment)
                         result = try await runner.run(arguments)
                     }
-                    if result.timedOut && !retried { retried = true; continue }
-                    if result.terminationStatus != 0, !retried,
+                    if result.timedOut && result.terminationStatus == 0 { throw ProviderFailure.timedOut }
+                    if result.timedOut && provider != .antigravity && !retried { retried = true; continue }
+                    if result.terminationStatus != 0, provider != .antigravity, !retried,
                        !Self.isLogout(stdout: result.stdout, stderr: result.stderr),
                        partialResult(for: provider, result: result, now: now, timeZone: timeZone, calendar: calendar) == nil {
                         retried = true

@@ -431,6 +431,7 @@ struct MultiCollapsedUsageView: View {
                     accountPreferences: accountPreferences)
                 ForEach(bars) { bar in
                     let arcs = Self.g1(for: bar, rows: rows)
+                    let reading = UsageAccessibility.ring(bar: bar, rows: rows, now: Date())
                     // Small sizes drop only the inner arc; the weekly % stays in the gap (see TabG1Gauge).
                     TabG1Gauge(bar: bar, outer: arcs.outer, weekly: arcs.inner,
                                diameter: layout.ringDiameter)
@@ -445,9 +446,10 @@ struct MultiCollapsedUsageView: View {
                                 .shadow(color: bar.isBlocked ? .clear : bar.providerColor.opacity(0.5), radius: 1.5)
                         }
                     }
-                    .help(Self.accessibilitySummary(for: bar, rows: rows))
+                    .help(reading.summary)
                     .accessibilityElement(children: .ignore)
-                    .accessibilityLabel(Self.accessibilitySummary(for: bar, rows: rows))
+                    .accessibilityLabel(reading.label)
+                    .accessibilityValue(reading.value)
                 }
             }
         }
@@ -475,25 +477,7 @@ struct MultiCollapsedUsageView: View {
     }
 
     static func accessibilitySummary(for bar: CollapsedUsageBar, rows: [ServiceRowModel]) -> String {
-        if bar.isBlocked { return "\(bar.ringName): \(bar.isStale ? "\(bar.failureText ?? "Stale"); " : "")\(CollapsedUsageBar.detailText(for: bar))" }
-        let arcs = g1(for: bar, rows: rows)
-        let windows = [arcs.outer, arcs.inner].compactMap { $0 }
-        guard !windows.isEmpty else {
-            if let failure = bar.failureText { return "\(bar.ringName): \(failure)" }
-            let details = RingDetailCardModel.visibleStats(for: bar)
-                .map { "\($0.title): \($0.valueText)" }.joined(separator: "; ")
-            return "\(bar.ringName): \(details.isEmpty ? "No data" : details)"
-        }
-        let values = windows.map { limit in
-            let label: String
-            switch ServiceRowModel.kind(limit.title) {
-            case .five: label = "5h"
-            case .week: label = "Weekly"
-            case .other: label = ServiceRowModel.shortLabel(limit.title)
-            }
-            return "\(label): \(limit.leftText), \(limit.resetText)"
-        }
-        return "\(bar.ringName): " + (bar.isStale ? "\(bar.failureText ?? "Stale"); " : "") + values.joined(separator: "; ")
+        UsageAccessibility.ring(bar: bar, rows: rows, now: Date()).summary
     }
 
     private static func scale(for value: Double) -> CGFloat {

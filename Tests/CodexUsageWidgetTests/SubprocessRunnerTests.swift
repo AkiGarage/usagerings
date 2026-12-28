@@ -2,6 +2,37 @@ import XCTest
 @testable import CodexUsageWidget
 
 final class SubprocessRunnerTests: XCTestCase {
+    func testInheritedOutputDescriptorsCannotOutliveTimeout() throws {
+        let runner = SubprocessRunner(executableURL: URL(fileURLWithPath: "/bin/sh"), timeout: 0.5)
+        let start = Date()
+        // A finite fallback also bounds this test on the broken implementation.
+        let result = try runner.runSync(["-c", "printf partial; /bin/sleep 4 & echo $! >&2"])
+        let elapsed = Date().timeIntervalSince(start)
+        let pid = try XCTUnwrap(Int32(String(decoding: result.stderr, as: UTF8.self)
+            .trimmingCharacters(in: .whitespacesAndNewlines)))
+        XCTAssertLessThan(elapsed, 2)
+        XCTAssertTrue(result.timedOut)
+        XCTAssertEqual(result.stdout, Data("partial".utf8))
+        for _ in 0..<50 where kill(pid, 0) == 0 { Thread.sleep(forTimeInterval: 0.01) }
+        XCTAssertEqual(kill(pid, 0), -1, "The sleeping writer must be gone")
+    }
+
+    func testTwoMiBStandardErrorAndSuccessfulExit() throws {
+        let runner = SubprocessRunner(executableURL: URL(fileURLWithPath: "/bin/sh"), timeout: 5)
+        let result = try runner.runSync(["-c", "/usr/bin/head -c 2097152 /dev/zero >&2; printf ok"])
+        XCTAssertEqual(result.stderr.count, 2_097_152)
+        XCTAssertEqual(result.stdout, Data("ok".utf8))
+        XCTAssertEqual(result.terminationStatus, 0)
+        XCTAssertFalse(result.timedOut)
+
+        // The same payload must survive a deadline when only the other pipe stays open.
+        let bounded = SubprocessRunner(executableURL: URL(fileURLWithPath: "/bin/sh"), timeout: 1)
+        let inherited = try bounded.runSync(["-c", "/usr/bin/head -c 2097152 /dev/zero >&2; printf ok; /bin/sleep 3 2>/dev/null &"])
+        XCTAssertTrue(inherited.timedOut)
+        XCTAssertEqual(inherited.stderr, result.stderr)
+        XCTAssertEqual(inherited.stdout, result.stdout)
+    }
+
     func testLargeStdoutCompletesWhileChildIsStreaming() throws {
         let runner = SubprocessRunner(executableURL: URL(fileURLWithPath: "/usr/bin/head"), timeout: 10)
 

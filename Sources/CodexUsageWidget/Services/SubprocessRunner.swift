@@ -18,8 +18,7 @@ struct SubprocessRunner: Sendable {
     /// Extra variables merged over the inherited environment (nil = inherit as is; blank value = unset).
     var environment: [String: String]? = nil
 
-    /// Drains block their thread until EOF and the timeout item must fire
-    /// while a drain holds another thread, so the queue is concurrent.
+    /// The timeout must be able to fire while a worker is waiting for output.
     fileprivate static let queue = DispatchQueue(
         label: "local.codex.CodexUsageWidget.subprocess",
         attributes: .concurrent
@@ -74,30 +73,54 @@ struct SubprocessRunner: Sendable {
         }
         termination.terminateIfRequestedBeforeLaunch()
 
-        let stdoutCell = OSAllocatedUnfairLock(initialState: Data())
-        let stderrCell = OSAllocatedUnfairLock(initialState: Data())
-        let drains = DispatchGroup()
-        for (pipe, cell) in [(stdoutPipe, stdoutCell), (stderrPipe, stderrCell)] {
-            drains.enter()
-            Self.queue.async {
-                cell.withLock { $0 = pipe.fileHandleForReading.readDataToEndOfFile() }
-                drains.leave()
-            }
-        }
-
+        let pid = process.processIdentifier
+        let ownsGroup = pid > 1 && getpgid(pid) == pid && getpgrp() != pid
         let timeoutItem = DispatchWorkItem {
             termination.escalate(markTimedOut: true)
         }
         Self.queue.asyncAfter(deadline: .now() + timeout, execute: timeoutItem)
 
-        process.waitUntilExit()
-        timeoutItem.cancel()
-        drains.wait()
+        defer { timeoutItem.cancel() }
 
+        // A grandchild can inherit either writer after the direct child has exited.
+        // Poll both pipes on this worker, keeping the deadline active until both EOFs.
+        let readers = [stdoutPipe.fileHandleForReading, stderrPipe.fileHandleForReading]
+        var fds = readers.map { pollfd(fd: $0.fileDescriptor, events: Int16(POLLIN), revents: 0) }
+        var output = [Data(), Data()]
+        var bytes = [UInt8](repeating: 0, count: 65536)
+        var failed = false
+        while fds.contains(where: { $0.fd >= 0 }), !termination.requested {
+            let ready = poll(&fds, 2, 50)
+            if ready < 0 {
+                if errno == EINTR { continue }
+                failed = true
+                break
+            }
+            for i in fds.indices where fds[i].revents != 0 {
+                let n = Darwin.read(fds[i].fd, &bytes, bytes.count)
+                if n > 0 {
+                    output[i].append(bytes, count: n)
+                } else if n == 0 {
+                    fds[i].fd = -1
+                } else if errno != EINTR && errno != EAGAIN {
+                    failed = true
+                    break
+                }
+            }
+            if failed { break }
+        }
+        if failed { termination.escalate(markTimedOut: false) }
+        process.waitUntilExit()
+        if fds.contains(where: { $0.fd >= 0 }) {
+            // Only signal a dedicated group we observed at launch, never a reused leader.
+            if ownsGroup, getpgid(pid) == -1, errno == ESRCH { killpg(pid, SIGKILL) }
+            if failed { throw CodexUsageError.commandFailed(-2, "output read failed") }
+            if !termination.timedOut, process.terminationStatus == 0 { throw CancellationError() }
+        }
         return CodexUsageService.CommandResult(
             terminationStatus: process.terminationStatus,
-            stdout: stdoutCell.withLock { $0 },
-            stderr: stderrCell.withLock { $0 },
+            stdout: output[0],
+            stderr: output[1],
             timedOut: termination.timedOut
         )
     }
@@ -123,6 +146,8 @@ private final class TerminationState: @unchecked Sendable {
     init(killGrace: TimeInterval) {
         self.killGrace = killGrace
     }
+
+    var requested: Bool { state.withLock { $0.requested } }
 
     var timedOut: Bool {
         state.withLock { $0.timedOut }

@@ -45,6 +45,7 @@ struct MultiEdgeTabView: View {
             }
         }
         .preferredColorScheme(preferences.appearance.colorScheme)
+        .accessibilityElement(children: isExpanded ? .ignore : .contain)
         .accessibilityLabel(accessibilityText)
         .onChange(of: store.snapshot, initial: true) {
             updateCollapsedSize()
@@ -131,19 +132,22 @@ struct MultiEdgeTabView: View {
     }
 
     private var accessibilityText: String {
-        let rows = ServiceRowModel.rows(for: store.snapshot,
-                                       splitAntigravityAccounts: preferences.splitAntigravityAccounts,
-                                       accountPreferences: preferences.accountPreferences)
-        let providers = rows.map { row in
-            if let failureText = row.failureText {
-                return "\(row.name) \(failureText)"
-            }
-            let windows = ([row.five, row.week].compactMap { $0 } + row.extras).map {
-                "\($0.title.lowercased()) \(Int($0.clampedLeftPercent.rounded()))% left"
-            }
-            return "\(row.name) \(windows.joined(separator: ", "))"
-        }
-        return "Multi usage tab, \(providers.joined(separator: ", "))"
+        // Collapsed rings are read one by one; only name the group around them.
+        guard isExpanded else { return "Multi usage tab" }
+        return Self.expandedAccessibilityText(for: store.snapshot, preferences: preferences)
+    }
+
+    /// Same wording as the rings: masked names, blocked state, reset time and hidden groups.
+    static func expandedAccessibilityText(for snapshot: MultiUsageSnapshot, preferences: PanelPreferences) -> String {
+        let split = preferences.splitAntigravityAccounts
+        let accounts = preferences.accountPreferences
+        let bars = CollapsedUsageBar.bars(for: snapshot, splitAntigravityAccounts: split, accountPreferences: accounts,
+                                          hiddenAntigravityGroups: preferences.hiddenAntigravityGroups)
+        let rows = ServiceRowModel.rows(for: snapshot,
+                                       splitAntigravityAccounts: split || accounts.primaryAccounts["antigravity"] != nil,
+                                       accountPreferences: accounts)
+        let readings = bars.map { MultiCollapsedUsageView.accessibilitySummary(for: $0, rows: rows) }
+        return (["Multi usage tab"] + readings).joined(separator: ", ")
     }
 
     private var collapsedSnapshot: MultiUsageSnapshot {
