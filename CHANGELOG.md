@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- Recover Gemini readings after all Aside windows are closed: ask the running Aside to re-open (after two minutes without input, at most hourly; a manual retry tries at once), then read again. Disable with `geminiAsideAutoReconnect`.
 - Refresh the dashboard and widget CSV as each provider responds, and keep scheduled updates active while the Mac is awake.
 - Preserve the original observation time in the widget CSV during temporary failures, including Claude login check timeouts. Retained readings expire at reset or after five hours, whichever comes first.
 

@@ -2,6 +2,7 @@ import AppKit
 
 enum GeminiReadError: Error {
     case authenticationRequired, failed, timedOut
+    case profileDisconnected
 }
 
 @MainActor
@@ -16,6 +17,64 @@ enum GeminiUsageURL {
               parts.host == "gemini.google.com", parts.user == nil, parts.password == nil,
               parts.port == nil || parts.port == 443 else { return false }
         return parts.percentEncodedPath.range(of: #"^(/u/[0-9]+)?/usage/?$"#, options: .regularExpression) != nil
+    }
+}
+
+/// The outside effects of re-opening an Aside window, so tests never touch the real app.
+@MainActor
+protocol AsideReconnecting {
+    /// Seconds since the last user input.
+    var idleSeconds: TimeInterval { get }
+    func frontmostBundleID() -> String?
+    func reopenAsideWindow()
+    func activate(bundleID: String)
+    /// A short, bounded wait for the profile to reconnect.
+    func settle() async
+}
+
+/// When to ask Aside for a window again, and whether to hand focus back. Pure so it can be tested.
+enum AsideReconnectPolicy {
+    static let minimumIdle: TimeInterval = 120
+    static let automaticGap: TimeInterval = 60 * 60
+
+    static func mayRequest(manual: Bool, idleSeconds: TimeInterval,
+                           lastAutomatic: TimeInterval?, uptime: TimeInterval) -> Bool {
+        if manual { return true }
+        guard idleSeconds >= minimumIdle else { return false }
+        guard let lastAutomatic else { return true }
+        return uptime - lastAutomatic >= automaticGap
+    }
+
+    /// Only undo our own focus change: the user's move to any other app is left alone.
+    static func appToRestore(before: String?, now: String?) -> String? {
+        now == GeminiAsideReader.bundleID && before != now ? before : nil
+    }
+}
+
+/// Aside drops every profile from its daemon once all of its windows are closed. Asking the running
+/// app to re-open (never a second instance or its executable, which stops the shared daemon) reconnects it.
+struct AsideWindowReopener: AsideReconnecting {
+    var idleSeconds: TimeInterval {
+        guard let anyInput = CGEventType(rawValue: ~0) else { return 0 }
+        return CGEventSource.secondsSinceLastEventType(.combinedSessionState, eventType: anyInput)
+    }
+
+    func frontmostBundleID() -> String? { NSWorkspace.shared.frontmostApplication?.bundleIdentifier }
+
+    func reopenAsideWindow() { open(GeminiAsideReader.bundleID, activates: false) }
+
+    func activate(bundleID: String) { open(bundleID, activates: true) }
+
+    func settle() async { try? await Task.sleep(for: .seconds(3)) }
+
+    /// Only an app that is already running is ever opened.
+    private func open(_ bundleID: String, activates: Bool) {
+        guard let url = NSRunningApplication.runningApplications(withBundleIdentifier: bundleID)
+            .first(where: { !$0.isTerminated })?.bundleURL else { return }
+        let configuration = NSWorkspace.OpenConfiguration()
+        configuration.activates = activates
+        configuration.createsNewApplicationInstance = false
+        NSWorkspace.shared.openApplication(at: url, configuration: configuration, completionHandler: nil)
     }
 }
 
@@ -72,6 +131,10 @@ struct GeminiAsideReader: GeminiUsageReading {
     // complete, tagged record only, and never log stdout, stderr or a redirect URL.
     nonisolated static func result(_ command: CodexUsageService.CommandResult) -> Result<String, GeminiReadError> {
         if command.timedOut { return .failure(.timedOut) }
+        if command.terminationStatus != 0,
+           String(decoding: command.stderr, as: UTF8.self).contains("is not connected to the daemon") {
+            return .failure(.profileDisconnected)
+        }
         guard command.terminationStatus == 0, let output = String(data: command.stdout, encoding: .utf8) else {
             return .failure(.failed)
         }
