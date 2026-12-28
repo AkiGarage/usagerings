@@ -629,7 +629,7 @@ final class GeminiAppUsageMonitor {
         state.lastRead = readAt
         defaults.set(readAt.timeIntervalSince1970, forKey: Self.lastReadKey)
         var result = await readPage()
-        guard current() else { return }
+        guard current(), !sleeping else { return }
         if case .failure(.profileDisconnected) = result,
            await requestReconnect(manual: manual, while: { current() && !self.sleeping }) {
             result = await readPage()

@@ -8,8 +8,10 @@ private final class ScriptedBridge: GeminiUsageReading {
     var results: [Result<String, GeminiReadError>] = []
     var fallback: Result<String, GeminiReadError> = .failure(.profileDisconnected)
     var reads = 0
+    var duringRead: () async -> Void = {}
     func read() async -> Result<String, GeminiReadError> {
         reads += 1
+        await duringRead()
         return results.isEmpty ? fallback : results.removeFirst()
     }
 }
@@ -143,6 +145,19 @@ final class GeminiAsideReconnectTests: XCTestCase {
         XCTAssertTrue(m.section.windows.isEmpty)
         XCTAssertEqual(m.section.failureText, "オフ")
         XCTAssertEqual(aside.activated, [])
+    }
+
+    func testSystemSleepDuringTheFirstReadNeverAsksForAWindow() async {
+        let m = monitor()
+        bridge.duringRead = {
+            m.start()
+            NSWorkspace.shared.notificationCenter.post(name: NSWorkspace.willSleepNotification, object: nil)
+        }
+        await m.tick()
+        XCTAssertEqual(aside.reopens, 0)
+        XCTAssertEqual(bridge.reads, 1)
+        XCTAssertEqual(logs, [])
+        m.stop()
     }
 
     func testSystemSleepDuringTheWaitStopsTheReread() async {
