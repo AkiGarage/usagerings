@@ -55,9 +55,9 @@ final class WidgetFeed {
     }
 
     func offer(_ snapshot: MultiUsageSnapshot, preferences: PanelPreferences,
-               targets: Set<ProviderID> = WidgetFeed.providers, partial: Bool = false) {
+               targets: Set<ProviderID> = WidgetFeed.providers, partial: Bool = false, deferredAntigravity: Bool = false) {
         // A partial export after re-enabling must reflect failures while disabled.
-        _ = update(snapshot, targets: targets, partial: partial)
+        _ = update(snapshot, targets: targets, partial: partial, deferredAntigravity: deferredAntigravity)
         writeCurrentRows(preferences)
     }
 
@@ -102,7 +102,8 @@ final class WidgetFeed {
     }
 
     // Never read the display cache for providers outside this fetch.
-    func update(_ snapshot: MultiUsageSnapshot, targets: Set<ProviderID>, partial: Bool, now: Date = Date()) -> [WidgetFeedRow] {
+    func update(_ snapshot: MultiUsageSnapshot, targets: Set<ProviderID>, partial: Bool, now: Date = Date(),
+                deferredAntigravity: Bool = false) -> [WidgetFeedRow] {
         if !partial || targets.contains(.claude) {
             let claude = targets.contains(.claude) ? snapshot.sections.first { $0.provider == .claude } : nil
             claudePending = claude?.claudePending == true
@@ -190,7 +191,7 @@ final class WidgetFeed {
             } else {
                 poolRows = poolRows.map(\.unavailable)
             }
-        } else if !partial {
+        } else if !partial && !deferredAntigravity {
             poolRows = []
         }
         return rows + poolRows

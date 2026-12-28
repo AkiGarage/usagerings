@@ -5,6 +5,7 @@ struct UsageLimitRow: View {
     let scale: CGFloat
 
     var body: some View {
+        let reading = UsageAccessibility.window(provider: "Codex", title: limit.title, limit: limit)
         VStack(alignment: .leading, spacing: 8 * scale) {
             Text(limit.title)
                 .font(.system(size: 16 * scale, weight: .bold))
@@ -46,6 +47,10 @@ struct UsageLimitRow: View {
                 .foregroundStyle(.secondary)
             }
         }
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel(reading.label)
+        .accessibilityValue(reading.value)
+        .focusable()
     }
 }
 

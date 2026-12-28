@@ -11,28 +11,34 @@ AIサービスの残り使用量とリセット時刻を、画面に浮かぶ小
 - 横・縦のレイアウト、パネルとバーそれぞれの拡大縮小、明暗テーマ、透明度の調整。
 - ローカルのClaude Codeログから読み取る使用制限。アカウント名は初期状態で非表示で、表示する場合も一部を伏せます。
 
-全体は約1分ごとに更新します。個別のデータ取得にはキャッシュや、制限に応じた待機時間があります。取得できない値は未取得として扱い、「まだ使える」とは判断しません。UIには日本語と英語が含まれます。
+全体は約1分ごとに更新します。Antigravity は通常10分ごと、連続失敗時は最長60分ごとに取得します。手動更新とリセット時の取得も前回から60秒以上空けます。個別のデータ取得にはキャッシュや、制限に応じた待機時間があります。取得できない値は未取得として扱い、「まだ使える」とは判断しません。UIには日本語と英語が含まれます。
 
 ## 対応プロバイダーと必要なもの
 
+<!-- provider-table:start -->
+
 | プロバイダー | データ取得元 | 必要な設定 |
 | --- | --- | --- |
-| OpenAI Codex | CodexBarCLI | CodexBarのインストールとCodex設定 |
+| Codex | CodexBarCLI | CodexBarのインストールとCodex設定 |
 | Claude Code | CodexBarCLI（`--source cli`）。制限表示はClaude Codeログでも補完 | CodexBarCLIで読めるログイン済みのClaude Code |
-| Google Antigravity | CodexBarCLI（`--source cli`）。公式の `agy -p /usage` 報告を読むだけで、プロンプトは送らず枠も使いません | ログイン済みのAntigravity CLI（`agy` 1.1.11以降） |
-| Z.ai / GLM Coding Plan | CodexBarCLI。追加情報はZ.aiのリセット券API | CodexBarのZ.ai設定 |
-| MiniMax / Kimi | CodexBarCLI | CodexBarで対象プロバイダーを設定 |
+| Antigravity | CodexBarCLI（`--source cli`）。公式の `agy -p /usage` 報告を読むだけで、プロンプトは送らず枠も使いません | ログイン済みのAntigravity CLI（`agy` 1.1.11以降） |
+| GLM Coding Plan | CodexBarCLI。追加情報はZ.aiのリセット券API | CodexBarのZ.ai設定 |
+| MiniMax | CodexBarCLI | CodexBarで対象プロバイダーを設定 |
+| Kimi | CodexBarCLI | CodexBarで対象プロバイダーを設定 |
 | DeepSeek | CodexBarCLI | CodexBarのDeepSeek設定。残高・使用実績を表示（割合の上限は表示しません） |
-| OpenDesign（Go） | OpenDesignのcontrol API。公式アプリのAMRログインが保存したcontrolKeyで認証 | OpenDesignアプリ（または `od amr login`）でログイン済みであること。Design Planの5時間枠・7日枠を表示 |
+| OpenDesign | OpenDesignのcontrol API。公式アプリのAMRログインが保存したcontrolKeyで認証 | OpenDesignアプリ（または `od amr login`）でログイン済みであること。Design Planの5時間枠・7日枠を表示 |
 | Grok | CodexBarCLI（`--source cli`）。公式Grok Build CLIの利用状況を読みます | ログイン済みのGrok Build CLI（`grok`） |
+| Gemini | Chrome の専用ウィンドウで Gemini アプリの使用量を読み取ります | Chrome でログインし、Gemini の読み取りを有効にしてください |
+
+<!-- provider-table:end -->
 
 **macOS 14以降**に対応します。ビルドには **Swift 5.9以降**を含むXcode Command Line Toolsと、固定バージョンのSparkleを取得するインターネット接続が必要です。使用する開発ツールを`xcode-select`で選択してください。
 
-**OpenDesign以外のすべての項目（Codex・Claude・Antigravity・Grok・GLM・MiniMax・Kimi・DeepSeek）の表示にCodexBarCLIが必要です。** OpenDesignはCodexBarCLIを経由せず、OpenDesignのcontrol APIから直接読みます。 参照先は `/Applications/CodexBar.app/Contents/Helpers/CodexBarCLI` に固定されており、`PATH`の検索や参照先を変える設定はありません。CodexBarのメニューバーアプリを起動し続ける必要はありません。このCLIがない場合は、各項目にその旨を表示します。
+**次の8項目（Codex・Claude・Antigravity・Grok・GLM・MiniMax・Kimi・DeepSeek）の表示にCodexBarCLIが必要です。** OpenDesignはCodexBarCLIを経由せず、OpenDesignのcontrol APIから直接読みます。 参照先は `/Applications/CodexBar.app/Contents/Helpers/CodexBarCLI` に固定されており、`PATH`の検索や参照先を変える設定はありません。CodexBarのメニューバーアプリを起動し続ける必要はありません。このCLIがない場合は、該当項目にその旨を表示します。
 
 Antigravity、Grok、Claudeの使用枠はCodexBarCLIの `--source cli` で読みます。Claudeは最初に公式の `claude auth status` でプロフィールごとの認証状態を確認します。未ログインのプロフィールにはログインが必要と表示し、そのプロフィールの使用量取得をスキップします。ほかのプロフィールは通常どおり取得します。Claudeの5時間・週間の使用量には通常のClaude Codeログインが必要です。1年有効な `claude setup-token` はモデル実行用で、使用量を読む権限がありません。UsageRingsはこれらのCLIのインストールやログイン画面を持ちません。設定が足りない場合はパネルに表示します。
 
-UsageRingsが読む鍵: GLMのリセット券用にCodexBarの `~/.config/codexbar/config.json`（または `~/.codexbar/config.json`）にあるZ.aiのAPIキーと、OpenDesignのDesign Plan枠用に公式OpenDesignアプリのAMRログインが `~/.amr/config.json`（profile `prod`）へ保存するcontrolKeyです。どちらも取得のたびに読み、それぞれの提供元にだけ送ります。Claudeのリセットチケットは、アプリ内で既存のClaude Code OAuthログインをKeychainから読み、Anthropicの固定APIにのみ送ります。Keychainに鍵は保存せず、ブラウザーのCookieやWebセッションも使いません。アカウントのパスワードを求めたり読んだりもしません。
+UsageRingsが読む鍵: GLMのリセット券用にCodexBarの `~/.config/codexbar/config.json`（または `~/.codexbar/config.json`）にあるZ.aiのAPIキーと、OpenDesignのDesign Plan枠用に公式OpenDesignアプリのAMRログインが `~/.amr/config.json`（profile `prod`）へ保存するcontrolKeyです。どちらも取得のたびに読み、それぞれの提供元にだけ送ります。Claudeのリセットチケットは、アプリ内で既存のClaude Code OAuthログインをKeychainから読み、Anthropicの固定APIにのみ送ります。Keychainに鍵は保存せず、Geminiの読み取りを有効にすると、ログイン済みのChromeセッションを使います。アカウントのパスワードを求めたり読んだりもしません。
 
 GLMのリセット券詳細は追加機能です。標準のCodexBar設定にあるglobalリージョンのZ.ai APIキーを利用します。この詳細取得は、設定ファイル・API接続先の上書きや複数トークンアカウントに対応していません。
 

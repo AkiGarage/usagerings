@@ -316,6 +316,35 @@ final class ClaudeCLIUsageTests: XCTestCase {
     }
 
     @MainActor
+    func testQueuedClaudeUpdateAfterStopDoesNotRewriteSnapshot() async throws {
+        let suite = UUID().uuidString
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let account = a
+        ClaudeCLIAccountSettings.save([account], defaults: defaults)
+        let usage = cli(CallLog())
+        let service = MultiUsageService(commandRunner: { _ in
+            CodexUsageService.CommandResult(terminationStatus: 0, stdout: Data("[]".utf8), stderr: Data())
+        }, claudeCLI: usage, retryDelay: 0)
+        let store = MultiUsageStore(service: service, snapshotURLs: [], preferences: PanelPreferences(defaults: defaults))
+        let initial = Date(timeIntervalSince1970: 100)
+        store.rawSnapshot = MultiUsageSnapshot(sections: [], codexSnapshot: nil, updatedAt: initial)
+        store.start()
+        // Keep the main actor until the real onChange has queued its task, then stop before it runs.
+        let queued = DispatchSemaphore(value: 0)
+        Task.detached {
+            await usage.refreshNow([account], timeZone: .current)
+            queued.signal()
+        }
+        XCTAssertEqual(queued.wait(timeout: .now() + 3), .success)
+        store.stop()
+        XCTAssertNotNil(usage.cachedSection(accounts: [account], now: Date(), timeZone: .current))
+        await Task { @MainActor in }.value
+        XCTAssertEqual(store.rawSnapshot?.updatedAt, initial)
+        XCTAssertTrue(store.rawSnapshot?.sections.isEmpty == true)
+    }
+
+    @MainActor
     func testApplyClaudeUpdatePreservesSingleClaudeBRemoteSlotAndProfileLabels() async throws {
         let now = Date()
         let usage = ClaudeCLIUsage(runner: { _, _ in

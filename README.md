@@ -11,28 +11,34 @@ A compact, floating macOS dashboard for AI usage limits. Keep remaining quota an
 - Horizontal or vertical layout, independent panel/bar zoom, light/dark appearance, and adjustable opacity.
 - Local Claude Code rate-limit events. Account labels are hidden by default; optional labels are masked.
 
-The dashboard refreshes about once a minute. Individual providers can cache results or back off after rate limits. Missing data is shown as unavailable; it is not a promise of unused quota. Some interface labels are currently Japanese.
+The dashboard refreshes about once a minute. Antigravity normally refreshes every 10 minutes. Repeated failures extend that interval to an hour. Manual and reset checks are at least 60 seconds apart. Individual providers can cache results or back off after rate limits. Missing data is shown as unavailable; it is not a promise of unused quota. Some interface labels are currently Japanese.
 
 ## Providers and requirements
 
+<!-- provider-table:start -->
+
 | Provider | Data source | Required setup |
 | --- | --- | --- |
-| OpenAI Codex | CodexBarCLI | CodexBar installed and its Codex provider configured |
+| Codex | CodexBarCLI | CodexBar installed and its Codex provider configured |
 | Claude Code | CodexBarCLI (`--source cli`); local Claude Code logs supplement limit notices | Claude Code signed in and readable by CodexBarCLI |
-| Google Antigravity | CodexBarCLI (`--source cli`), which reads the official `agy -p /usage` report; no prompt is sent and no quota is spent | Antigravity CLI (`agy` 1.1.11 or later) installed and signed in |
-| Z.ai / GLM Coding Plan | CodexBarCLI; Z.ai reset-ticket API for optional detail | CodexBar's Z.ai provider configured |
-| MiniMax / Kimi | CodexBarCLI | The corresponding provider configured in CodexBar |
+| Antigravity | CodexBarCLI (`--source cli`), which reads the official `agy -p /usage` report; no prompt is sent and no quota is spent | Antigravity CLI (`agy` 1.1.11 or later) installed and signed in |
+| GLM Coding Plan | CodexBarCLI; Z.ai reset-ticket API for optional detail | CodexBar's Z.ai provider configured |
+| MiniMax | CodexBarCLI | The corresponding provider configured in CodexBar |
+| Kimi | CodexBarCLI | The corresponding provider configured in CodexBar |
 | DeepSeek | CodexBarCLI | DeepSeek configured in CodexBar; balance and usage details without a quota percentage |
-| OpenDesign (Go) | OpenDesign control API, authenticated with the control key from the official app's AMR login | A signed-in OpenDesign app (or `od amr login`); shows the Design Plan 5-hour and 7-day windows |
+| OpenDesign | OpenDesign control API, authenticated with the control key from the official app's AMR login | A signed-in OpenDesign app (or `od amr login`); shows the Design Plan 5-hour and 7-day windows |
 | Grok | CodexBarCLI (`--source cli`), which reads the official Grok Build CLI billing report | Grok Build CLI (`grok`) installed and signed in |
+| Gemini | Gemini app usage page in a dedicated Chrome window | Sign in to Gemini in Chrome and enable Gemini usage reading |
+
+<!-- provider-table:end -->
 
 Requires **macOS 14 or later**. Building requires Xcode Command Line Tools with **Swift 5.9 or later** and internet access to resolve the pinned Sparkle dependency. The command-line tools must be selected with `xcode-select`.
 
-**CodexBarCLI is required for every section except OpenDesign: Codex, Claude, Antigravity, Grok, GLM, MiniMax, Kimi, and DeepSeek.** OpenDesign is read directly from its control API and never from CodexBarCLI. This version looks for it at `/Applications/CodexBar.app/Contents/Helpers/CodexBarCLI`; it does not search `PATH` or offer a CLI-path setting. The CodexBar menu bar app does not need to stay open. Without it, every section reports the missing helper.
+**CodexBarCLI is required for eight providers: Codex, Claude, Antigravity, Grok, GLM, MiniMax, Kimi, and DeepSeek.** OpenDesign is read directly from its control API and never from CodexBarCLI. UsageRings looks for CodexBarCLI at `/Applications/CodexBar.app/Contents/Helpers/CodexBarCLI`; it does not search `PATH` or offer a CLI-path setting. The CodexBar menu bar app does not need to stay open. Sections that require the helper report when it is missing.
 
 Antigravity, Grok, and Claude usage windows are read through CodexBarCLI with `--source cli`. For Claude, UsageRings first checks each profile with the official `claude auth status` command. A signed-out profile shows a sign-in indicator and skips the usage request. Other profiles keep their own readings. Claude's five-hour and weekly usage require a regular Claude Code login. The one-year token from `claude setup-token` authorizes model requests and lacks permission to read usage. UsageRings does not install those CLIs or provide an account-sign-in screen. Missing setup is reported in the panel.
 
-Keys UsageRings reads: the Z.ai API key from CodexBar's `~/.config/codexbar/config.json` (or `~/.codexbar/config.json`) for GLM reset tickets, and the controlKey that the official OpenDesign app's AMR login stores in `~/.amr/config.json` (profile `prod`) for the OpenDesign Design Plan windows. Both are read per fetch and only sent to their own provider. For Claude reset tickets, the app reads the existing Claude Code OAuth login from the Keychain and sends one read-only GET to the fixed Anthropic usage endpoint, with redirects and cookies disabled. Ticket reads are at least 15 minutes apart per account; HTTP 429 respects a longer Retry-After and shows a rate-limit note instead of zero tickets. UsageRings stores no keys in the Keychain, uses no browser cookies or web sessions, and never asks for or reads your account passwords.
+Keys UsageRings reads: the Z.ai API key from CodexBar's `~/.config/codexbar/config.json` (or `~/.codexbar/config.json`) for GLM reset tickets, and the controlKey that the official OpenDesign app's AMR login stores in `~/.amr/config.json` (profile `prod`) for the OpenDesign Design Plan windows. Both are read per fetch and only sent to their own provider. For Claude reset tickets, the app reads the existing Claude Code OAuth login from the Keychain and sends one read-only GET to the fixed Anthropic usage endpoint, with redirects and cookies disabled. Ticket reads are at least 15 minutes apart per account; HTTP 429 respects a longer Retry-After and shows a rate-limit note instead of zero tickets. UsageRings stores no keys in the Keychain, and never asks for or reads your account passwords. The optional Gemini reader uses your signed-in Chrome session.
 
 Optional GLM reset-ticket details use the default CodexBar configuration's global-region Z.ai API key. Custom config/API-host overrides and multiple token accounts are not supported by that detail reader.
 

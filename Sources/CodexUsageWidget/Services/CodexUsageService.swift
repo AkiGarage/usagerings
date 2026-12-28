@@ -63,7 +63,7 @@ struct CodexUsageService: Sendable {
 
     func fetch() throws -> UsageSnapshot {
         let result = try runCodexBar(arguments: ["usage", "--provider", "codex", "--format", "json"])
-        guard result.terminationStatus == 0 else {
+        guard !result.timedOut, result.terminationStatus == 0 else {
             throw CodexUsageError.commandFailure(
                 exitCode: result.terminationStatus,
                 stdout: result.stdout,
