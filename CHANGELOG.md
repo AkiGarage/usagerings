@@ -1,5 +1,9 @@
 # Changelog
 
+## Unreleased
+
+- Antigravity: while a pool's weekly limit is used up, show the 5-hour limit as not applicable in the panel and rings, and write `not_applicable` (instead of `unavailable` or a percentage) to the widget CSV.
+
 ## 0.0.1 — initial public release
 
 - Introduce UsageRings, the multi-provider macOS floating usage dashboard for Codex, Claude Code, Antigravity, GLM Coding Plan, and Grok.

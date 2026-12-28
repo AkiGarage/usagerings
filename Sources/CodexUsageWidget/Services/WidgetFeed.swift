@@ -6,6 +6,14 @@ struct WidgetFeedRow {
     let observedAt: Date?
     var slot: Int
     var legacyGemini = false
+    /// Weekly reset that ends a `not_applicable` row; nil when the source reports none.
+    var notApplicableUntil: Date? = nil
+
+    var expiry: Date? { geminiExpiry ?? notApplicableUntil }
+
+    func validPoolRow(at now: Date) -> Self {
+        notApplicableUntil.map { $0 <= now } == true ? unavailable : self
+    }
 
     var geminiExpiry: Date? {
         guard reading.provider == ProviderID.gemini.rawValue, reading.remainingPercent != nil, let observedAt else { return nil }
@@ -68,11 +76,12 @@ final class WidgetFeed {
         let folder = preferences.claudeWidgetFeedFolder
         let generation = preferences.feedGeneration
         let token = generation.withLock { $0 }
-        if let expiry = rows.compactMap(\.geminiExpiry).min() {
+        if let expiry = rows.compactMap(\.expiry).min() {
             geminiExpiryTask = Task { [weak self, weak preferences] in
                 try? await Task.sleep(for: .seconds(max(0, expiry.timeIntervalSinceNow)), tolerance: .milliseconds(50))
                 guard !Task.isCancelled, let self, let preferences, generation.withLock({ $0 == token }) else { return }
                 self.expireGeminiRows(at: Date())
+                self.poolRows = self.poolRows.map { $0.validPoolRow(at: Date()) }
                 self.writeCurrentRows(preferences)
             }
         }
@@ -186,18 +195,19 @@ final class WidgetFeed {
         }
         if targets.contains(.antigravity) {
             if let section = snapshot.sections.first(where: { $0.provider == .antigravity }) {
-                poolRows = antigravityRows(section, updatedAt: snapshot.updatedAt)
+                poolRows = antigravityRows(section, updatedAt: snapshot.updatedAt, now: now)
             } else {
                 poolRows = poolRows.map(\.unavailable)
             }
         } else if !partial {
             poolRows = []
         }
+        poolRows = poolRows.map { $0.validPoolRow(at: now) }
         return rows + poolRows
     }
 
     // Keep the two shared pools separate from CloudKit's provider/account/window keys.
-    private func antigravityRows(_ section: ProviderSection, updatedAt: Date) -> [WidgetFeedRow] {
+    private func antigravityRows(_ section: ProviderSection, updatedAt: Date, now: Date) -> [WidgetFeedRow] {
         let failed = section.isStale || section.failureReason != nil ||
             (section.failureText != nil && !section.accounts.contains(where: \.feedFailed))
         if failed && section.accounts.isEmpty && !poolRows.isEmpty {
@@ -211,7 +221,16 @@ final class WidgetFeed {
                 let limits = section.windows.filter {
                     ($0.accountIndex ?? 0) == account.index && ServiceRowModel.antigravityGroupName($0.title) == group
                 }
+                let usedUp = failed || account.feedFailed ? nil : ServiceRowModel.usedUpAntigravityWeek(limits, now: now)
                 for period in UsageLimit.AntigravityPeriod.allCases {
+                    if period == .session, let usedUp {
+                        let reading = CloudReading(provider: provider, accountID: id, window: "session",
+                                                   remainingPercent: nil, resetAt: nil, availability: "not_applicable")
+                        var row = WidgetFeedRow(reading: reading, observedAt: usedUp.week.observedAt ?? updatedAt, slot: index + 1)
+                        row.notApplicableUntil = usedUp.until == .distantFuture ? nil : usedUp.until
+                        result.append(row)
+                        continue
+                    }
                     var pool = section
                     pool.windows = limits.filter { $0.antigravityPeriod == period }
                     let limit = pool.lowestLeftWindow

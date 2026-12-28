@@ -7,6 +7,8 @@ struct ServiceRowModel: Identifiable {
     let color: Color
     var five: UsageLimit?
     var week: UsageLimit?
+    /// Antigravity hides the 5h limit while the weekly one is used up; `five` is then nil.
+    var fiveNotApplicable = false
     var extras: [UsageLimit] = []
     var chips: [String] = []
     /// Masked account label when the service reports one (shown only if enabled).
@@ -85,6 +87,26 @@ struct ServiceRowModel: Identifiable {
         return short == kind ? title : short
     }
 
+    static let fiveNotApplicableText = "適用外（週の上限に到達）"
+
+    /// The one rule for "the 5h limit does not apply" (CSV, panel and rings): one account's pool
+    /// whose weekly remainder rounds to 0 and has not reset yet.
+    static func usedUpAntigravityWeek(_ limits: [UsageLimit], now: Date) -> (week: UsageLimit, until: Date)? {
+        guard let week = limits.filter({ $0.antigravityPeriod == .weekly })
+                .min(by: { $0.clampedLeftPercent < $1.clampedLeftPercent }),
+              week.clampedLeftPercent.rounded() == 0 else { return nil }
+        let until = week.resetAt ?? RingResetFormat.date(fromResetText: week.resetText, now: now) ?? .distantFuture
+        return until > now ? (week, until) : nil
+    }
+
+    /// Drops the 5h windows of used-up accounts from one Antigravity group.
+    static func antigravityWindows(_ limits: [UsageLimit], now: Date) -> (windows: [UsageLimit], fiveNotApplicable: Bool) {
+        let accounts = Dictionary(grouping: limits) { $0.accountIndex ?? 0 }
+        let usedUp = Set(accounts.filter { usedUpAntigravityWeek($0.value, now: now) != nil }.keys)
+        let windows = limits.filter { !(usedUp.contains($0.accountIndex ?? 0) && $0.antigravityPeriod == .session) }
+        return (windows, !accounts.isEmpty && usedUp.count == accounts.count)
+    }
+
     enum Kind { case five, week, other }
     /// Real titles include "5h", "Session", "Weekly", and Antigravity's
     /// "Five Hour Limit Remaining" / "Weekly Limit Remaining".
@@ -133,7 +155,7 @@ struct ServiceRowModel: Identifiable {
                      accountPreferences: AccountPreferences = AccountPreferences()) -> [Self] {
         snapshot.sections.flatMap { section in
             rows(for: section, showAccounts: showAccounts, splitAntigravityAccounts: splitAntigravityAccounts,
-                 accountPreferences: accountPreferences).map { row in
+                 accountPreferences: accountPreferences, now: snapshot.updatedAt).map { row in
                 var row = row
                 // Mirror the tab ring's lock exactly (GLM: only the 5h window locks).
                 let windows = [row.five, row.week].compactMap { $0 } + row.extras
@@ -153,7 +175,7 @@ struct ServiceRowModel: Identifiable {
 
     static func rows(for section: ProviderSection, showAccounts: Bool = false,
                      splitAntigravityAccounts: Bool = false,
-                     accountPreferences: AccountPreferences = AccountPreferences()) -> [Self] {
+                     accountPreferences: AccountPreferences = AccountPreferences(), now: Date = Date()) -> [Self] {
         let provider = section.provider
         let profileRows = section.claudeProfileNotices.map { notice in
             Self(id: notice.id, name: notice.name, color: CollapsedUsageBar.claudeBColor,
@@ -164,7 +186,7 @@ struct ServiceRowModel: Identifiable {
         if splitAccounts, section.accountIndices.count > 1 {
             return section.accountIndices.flatMap { index in
                 Self.rows(for: section.forAccount(index), showAccounts: showAccounts,
-                     accountPreferences: accountPreferences).map { row in
+                     accountPreferences: accountPreferences, now: now).map { row in
                     var row = row
                     if provider == .antigravity {
                         let group = String(row.id.dropFirst("antigravity-".count))
@@ -218,7 +240,11 @@ struct ServiceRowModel: Identifiable {
             let labels = section.displayAccounts.compactMap { accountPreferences.label(for: $0.id) }
             if !labels.isEmpty { row.name += " · " + labels.joined(separator: " / ") }
             row.account = (groups[k] ?? []).lazy.compactMap { accountPrefix($0.title) }.first
-            for limit in groups[k] ?? [] {
+            var limits = groups[k] ?? []
+            if provider == .antigravity {
+                (limits, row.fiveNotApplicable) = antigravityWindows(limits, now: now)
+            }
+            for limit in limits {
                 switch kind(limit.title) {
                 case .five where row.five == nil: row.five = limit
                 case .week where row.week == nil: row.week = limit
@@ -467,6 +493,7 @@ struct ServiceRowView: View {
                 if style == .detail, !row.detailPaces(now: Date()).isEmpty || !detailOthers.isEmpty {
                     // 詳細: every window gets the same full-width bar (5h first, then weekly, then others like GLM MCP).
                     VStack(alignment: .leading, spacing: 10) {
+                        if row.fiveNotApplicable { notReported("5h", ServiceRowModel.fiveNotApplicableText) }
                         ForEach(Array(row.detailPaces(now: Date()).enumerated()), id: \.offset) { _, pace in
                             WeeklyPaceBar(pace: pace, blocked: row.isLockedOut(pace))
                         }
@@ -479,6 +506,7 @@ struct ServiceRowView: View {
                     .padding(.top, 4)
                 } else {
                     if let five = row.five { valueLine(label: "5h", limit: five, outer: true) }
+                    else if row.fiveNotApplicable { notReported("5h", ServiceRowModel.fiveNotApplicableText) }
                     else if row.week != nil { notReported("5h") }
                     ForEach(Array(row.remainingExtras.filter { ServiceRowModel.kind($0.title) == .five }.enumerated()), id: \.offset) { _, extra in extraBar(extra) }
                     if let week = row.week { valueLine(label: "週", limit: week, outer: row.five == nil) }
@@ -541,7 +569,7 @@ struct ServiceRowView: View {
     }
 
     /// シンプル: dot | label | bar (same flexible width on every line of every provider) | value | reset.
-    private func simpleLine(label: String, limit: UsageLimit?, outer: Bool, dot: Bool) -> some View {
+    private func simpleLine(label: String, limit: UsageLimit?, outer: Bool, dot: Bool, missing: String = "枠なし") -> some View {
         HStack(spacing: 8) {
             Group {
                 if dot {
@@ -562,7 +590,7 @@ struct ServiceRowView: View {
                 Text(limit.shortReset).font(UsageLayout.captionFont).foregroundStyle(.tertiary).lineLimit(1)
                     .frame(width: 84, alignment: .leading)
             } else {
-                Text("枠なし").font(UsageLayout.captionFont).foregroundStyle(.tertiary)
+                Text(missing).font(UsageLayout.captionFont).foregroundStyle(.tertiary)
                 Spacer(minLength: 0)
             }
         }
@@ -572,8 +600,8 @@ struct ServiceRowView: View {
         simpleLine(label: label, limit: limit, outer: outer, dot: true)
     }
 
-    private func notReported(_ label: String) -> some View {
-        simpleLine(label: label, limit: nil, outer: false, dot: false)
+    private func notReported(_ label: String, _ missing: String = "枠なし") -> some View {
+        simpleLine(label: label, limit: nil, outer: false, dot: false, missing: missing)
     }
 
     private func extraBar(_ limit: UsageLimit) -> some View {
