@@ -86,4 +86,42 @@ final class SubprocessRunnerTests: XCTestCase {
         XCTAssertFalse(result.timedOut)
         XCTAssertNotEqual(result.terminationStatus, 0)
     }
+
+    private func touchResult(shouldLaunch: (@Sendable () -> Bool)?, cancelled: Bool = false) async throws
+        -> (marker: Bool, result: CodexUsageService.CommandResult?) {
+        let marker = FileManager.default.temporaryDirectory.appending(path: "ur-runner-\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: marker) }
+        var runner = SubprocessRunner(executableURL: URL(fileURLWithPath: "/usr/bin/touch"), timeout: 10)
+        runner.shouldLaunch = shouldLaunch
+        let task = Task { () -> CodexUsageService.CommandResult? in
+            if cancelled { while !Task.isCancelled { await Task.yield() } }
+            return try await runner.run([marker.path])
+        }
+        if cancelled { task.cancel() }
+        let result = try await task.value
+        return (FileManager.default.fileExists(atPath: marker.path), result)
+    }
+
+    func testShouldLaunchFalseDoesNotSpawnAndFailsLikeLaunchFailure() async throws {
+        let ok = try await touchResult(shouldLaunch: { true })
+        XCTAssertTrue(ok.marker)
+        do {
+            _ = try await touchResult(shouldLaunch: { false })
+            XCTFail("expected launch failure")
+        } catch CodexUsageError.commandFailed(let status, _) {
+            XCTAssertEqual(status, -1)
+        }
+        let denied = FileManager.default.temporaryDirectory.appending(path: "ur-runner-\(UUID().uuidString)")
+        var runner = SubprocessRunner(executableURL: URL(fileURLWithPath: "/usr/bin/touch"))
+        runner.shouldLaunch = { false }
+        _ = try? await runner.run([denied.path])
+        XCTAssertFalse(FileManager.default.fileExists(atPath: denied.path))
+    }
+
+    func testRunCancelledBeforeSpawnDoesNotSpawn() async throws {
+        let outcome = try await touchResult(shouldLaunch: nil, cancelled: true)
+        XCTAssertFalse(outcome.marker)
+        XCTAssertNotEqual(outcome.result?.terminationStatus, 0)
+        XCTAssertFalse(outcome.result?.timedOut ?? true)
+    }
 }

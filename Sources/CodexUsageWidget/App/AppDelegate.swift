@@ -64,7 +64,6 @@ final class NanoUpdateController {
 
 @MainActor
 final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
-    /// Right-click menu item; no （開いている Chrome タブから） suffix (Aki t1661u).
     nonisolated static let geminiReadingMenuTitle = "Gemini の使用量を読む"
     private let persona: any AppPersona
     private let demoMode: DemoMode
@@ -370,8 +369,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         NSMenu.popUpContextMenu(makeTabMenu(), with: event, for: view)
     }
 
-    @objc private func recreateGeminiWindow() {
-        NotificationCenter.default.post(name: GeminiDedicatedWindow.recreateRequest, object: nil)
+    @objc private func retryGeminiReading() {
+        NotificationCenter.default.post(name: GeminiAppUsageMonitor.retryRequest, object: nil)
     }
 
     func makeTabMenu() -> NSMenu {
@@ -380,7 +379,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         menu.addItem(NSMenuItem(title: toggleTitle, action: #selector(togglePanel), keyEquivalent: ""))
         menu.addItem(NSMenuItem(title: "Refresh", action: #selector(refreshUsage), keyEquivalent: ""))
         if (persona as? MultiProviderPersona)?.geminiReadingEnabled == true {
-            let g = NSMenuItem(title: "Gemini の読み取りを再試行", action: #selector(recreateGeminiWindow), keyEquivalent: "")
+            let g = NSMenuItem(title: "Gemini の読み取りを再試行", action: #selector(retryGeminiReading), keyEquivalent: "")
             g.target = self
             menu.addItem(g)
         }
@@ -483,7 +482,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             ringsItem.submenu = ringsMenu
             menu.addItem(ringsItem)
             if let multi = persona as? MultiProviderPersona, let on = multi.geminiReadingEnabled {
-                // Only this explicit click may show the macOS Automation dialog (once).
                 let gemini = NSMenuItem(title: Self.geminiReadingMenuTitle,
                                         action: #selector(toggleGeminiReading), keyEquivalent: "")
                 gemini.target = self
