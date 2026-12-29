@@ -591,7 +591,7 @@ final class GeminiAppUsageMonitor {
         // expired (shouldRead), and it must be allowed to see its own result so a good page can
         // clear the halt. `tick` is serialised by `inFlight`, so nothing else changes the halt.
         func current() -> Bool { gen == generation && active }
-        let now = clock()
+        var now = clock()
         if let last = state.lastRead, now < last { // clock moved back: rebase, read again after interval
             state.lastRead = now; defaults.set(now.timeIntervalSince1970, forKey: Self.lastReadKey)
         }
@@ -614,7 +614,7 @@ final class GeminiAppUsageMonitor {
         let wasResetRetry = !manual && GeminiReadPolicy.isResetDue(state, now: now)
         if wasResetRetry { state.resetRetryCount += 1 }
         lastReadUptime = up
-        let readAt = clock() // spacing counts from the actual read, not the tick start
+        let readAt = clock() // stamped at the start too, so a read cancelled mid-way still counts
         state.lastRead = readAt
         defaults.set(readAt.timeIntervalSince1970, forKey: Self.lastReadKey)
         let task = Task { await bridge.read() }
@@ -622,13 +622,22 @@ final class GeminiAppUsageMonitor {
         let result = await task.value
         readTask = nil
         guard current() else { return }
+        // A read can last 45s: spacing, halt time and reset checks count from its end. Not stamped
+        // when cancelled (sleep), so a read on wake is still allowed at once.
+        now = clock()
+        lastReadUptime = uptime()
+        state.lastRead = now
+        defaults.set(now.timeIntervalSince1970, forKey: Self.lastReadKey)
         switch result {
         case .failure(.timedOut):
             publish(cachedOrUnknown("不明（Aside の応答がありません。次の更新で自動再試行します）"))
         case .failure(.authenticationRequired):
             publish(cachedOrUnknown(haltText("一時停止（" + Self.signInText, at: now)))
+        case .failure(.notConfigured):
+            publish(cachedOrUnknown("未設定（Gemini を読む Aside プロファイルを設定してください。設定方法は README を参照）"))
         case .failure(.failed):
-            publish(cachedOrUnknown("不明（Aside の読み取りに一時失敗。次の更新で自動再試行します）"))
+            publish(cachedOrUnknown(bridge.isRunning ? "不明（Aside の読み取りに一時失敗。次の更新で自動再試行します）"
+                                                      : "Aside が起動していません"))
         case let .success(text):
             switch GeminiAppUsageParser.parse(text) {
             case .blocked:

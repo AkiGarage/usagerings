@@ -771,6 +771,108 @@ final class GeminiAppUsageMonitorTests: XCTestCase {
         XCTAssertFalse(m.section.isStale)
     }
 
+    func testUnsetProfileIsReportedAsNotConfiguredNeverHaltsAndRecovers() async {
+        let b = FakeGeminiBridge(); b.text = .failure(.notConfigured)
+        var now = noon
+        let m = make(b, now: now)
+        m.clock = { now }
+        await m.setEnabled(true)
+        XCTAssertEqual(b.textReads, 1)
+        let text = m.section.failureText ?? ""
+        XCTAssertTrue(text.contains("未設定") && text.contains("Aside プロファイル") && text.contains("README"), text)
+        XCTAssertFalse(text.contains("一時失敗") || text.contains("自動再試行"), text)
+        XCTAssertFalse(m.state.halted)
+        XCTAssertFalse(defaults.bool(forKey: GeminiAppUsageMonitor.haltedKey))
+        b.text = .success("Usage limits\nCurrent usage\n40% used\nWeekly limit\n10% used")
+        now = now.addingTimeInterval(300); await m.tick()
+        XCTAssertEqual(b.textReads, 2)
+        XCTAssertEqual(m.section.windows.map(\.leftPercent), [60, 90])
+        XCTAssertNil(m.section.failureText)
+    }
+
+    func testAsideQuittingDuringAReadIsReportedAsNotRunning() async {
+        let b = FakeGeminiBridge(); b.text = .failure(.failed)
+        b.onRead = { b.isRunning = false }
+        let m = make(b, now: noon)
+        await m.setEnabled(true)
+        XCTAssertEqual(b.textReads, 1)
+        XCTAssertTrue(m.section.failureText?.contains("Aside が起動していません") == true, m.section.failureText ?? "")
+        XCTAssertFalse(m.section.failureText?.contains("一時失敗") == true)
+    }
+
+    private func clockedMonitor(_ b: FakeGeminiBridge, start: Date, up: Double = 1000) -> (GeminiAppUsageMonitor, Clock) {
+        let c = Clock(now: start, up: up)
+        let m = GeminiAppUsageMonitor(bridge: b, defaults: defaults)
+        m.clock = { c.now }; m.uptime = { c.up }; m.idleSeconds = { 1 }; m.screenAsleep = { false }
+        return (m, c)
+    }
+
+    final class Clock { var now: Date; var up: Double
+        init(now: Date, up: Double) { self.now = now; self.up = up }
+        func advance(_ s: TimeInterval) { now = now.addingTimeInterval(s); up += s }
+    }
+
+    func testResetRetrySpacingCountsFromTheEndOfATimedOutRead() async {
+        let b = FakeGeminiBridge()
+        let day = Calendar.current.date(bySettingHour: 15, minute: 58, second: 0, of: noon)!
+        let (m, c) = clockedMonitor(b, start: day)
+        b.text = .success("Usage limits\nCurrent usage\n80% used\n16:00にリセット\nWeekly limit\n10% used\n翌週の7:39にリセットされます\n@@loaded \(Int(day.timeIntervalSince1970))")
+        await m.setEnabled(true)
+        XCTAssertEqual(b.textReads, 1)
+        c.advance(130) // 16:00:10, past reset + 8s
+        b.text = .failure(.timedOut)
+        b.onRead = { c.advance(45) }
+        await m.tick()
+        XCTAssertEqual(b.textReads, 2)
+        b.onRead = nil
+        c.advance(1); await m.tick()
+        XCTAssertEqual(b.textReads, 2, "1s after the end of the timed-out read")
+        c.advance(33); await m.tick()
+        XCTAssertEqual(b.textReads, 2, "34s after the end: second retry waits for 35s")
+        c.advance(1); await m.tick()
+        XCTAssertEqual(b.textReads, 3, "35s after the end")
+    }
+
+    func testManualRefreshGapCountsFromTheEndOfALongRead() async {
+        let b = FakeGeminiBridge()
+        let (m, c) = clockedMonitor(b, start: noon)
+        await m.setEnabled(true)
+        XCTAssertEqual(b.textReads, 1)
+        c.advance(600)
+        b.onRead = { c.advance(25) }
+        await m.tick(manual: true)
+        XCTAssertEqual(b.textReads, 2)
+        b.onRead = nil
+        c.advance(19); await m.tick(manual: true)
+        XCTAssertEqual(b.textReads, 2, "19s after the end of a 25s read")
+        c.advance(1); await m.tick(manual: true)
+        XCTAssertEqual(b.textReads, 3, "20s after the end")
+    }
+
+    func testResetThatPassesDuringTheReadIsNotExportedAsCurrent() async {
+        let b = FakeGeminiBridge()
+        let start = Calendar.current.date(bySettingHour: 15, minute: 59, second: 50, of: noon)!
+        let (m, c) = clockedMonitor(b, start: start)
+        b.text = .success("Usage limits\nCurrent usage\n80% used\n16:00にリセット\nWeekly limit\n10% used\n翌週の7:39にリセットされます\n@@loaded \(Int(start.timeIntervalSince1970))")
+        b.onRead = { c.advance(45) }
+        await m.setEnabled(true)
+        XCTAssertEqual(b.textReads, 1)
+        XCTAssertFalse(m.section.windows.contains { $0.title == "Gemini · 5h" }, "the 5h reset elapsed while the page was read")
+        let cached = defaults.dictionary(forKey: GeminiAppUsageMonitor.cacheKey)?["windows"] as? [[String: Any]] ?? []
+        XCTAssertFalse(cached.contains { ($0["title"] as? String) == "Gemini · 5h" })
+        XCTAssertEqual(m.state.lastRead, c.now, "spacing counts from the end of the read")
+    }
+
+    func testAuthenticationHaltStartsAtTheEndOfTheRead() async {
+        let b = FakeGeminiBridge(); b.text = .failure(.authenticationRequired)
+        let (m, c) = clockedMonitor(b, start: noon)
+        b.onRead = { c.advance(45) }
+        await m.setEnabled(true)
+        XCTAssertTrue(m.state.halted)
+        XCTAssertEqual(m.state.haltedAt, noon.addingTimeInterval(45))
+        XCTAssertEqual(defaults.double(forKey: GeminiAppUsageMonitor.haltedAtKey), noon.addingTimeInterval(45).timeIntervalSince1970, accuracy: 0.001)
+    }
+
     func testHiddenProviderNeverReads() async {
         let b = FakeGeminiBridge(); let m = make(b, now: noon)
         m.isVisible = { false }

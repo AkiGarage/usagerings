@@ -13,11 +13,15 @@ struct WidgetFeedRow {
     var expiry: Date? { retainedUntil ?? geminiExpiry ?? notApplicableUntil }
 
     func afterFailure(_ reason: UsageFailureReason?, at now: Date) -> Self {
+        let notApplicable = reading.availability == "not_applicable"
         guard reason?.isTransient == true, let observedAt, observedAt <= now,
-              let reset = reading.resetAt, reset > now, reading.remainingPercent != nil,
-              now.timeIntervalSince(observedAt) < UsageLimit.staleMaxAge else { return unavailable }
+              now.timeIntervalSince(observedAt) < UsageLimit.staleMaxAge,
+              reading.remainingPercent != nil || notApplicable else { return unavailable }
+        // A row without an end time (no reset reported) is bounded by the age limit alone.
+        let end = notApplicable ? notApplicableUntil : reading.resetAt
+        if let end, end <= now { return unavailable }
         var row = self
-        row.retainedUntil = min(observedAt.addingTimeInterval(UsageLimit.staleMaxAge), reset)
+        row.retainedUntil = min(observedAt.addingTimeInterval(UsageLimit.staleMaxAge), end ?? .distantFuture)
         return row
     }
 
@@ -210,7 +214,8 @@ final class WidgetFeed {
             if let section = snapshot.sections.first(where: { $0.provider == .antigravity }) {
                 poolRows = antigravityRows(section, updatedAt: snapshot.updatedAt, now: now)
             } else {
-                poolRows = poolRows.map(\.unavailable)
+                // The store fetches every enabled provider, so a target without a section is a hidden one.
+                poolRows = []
             }
         } else if !partial {
             poolRows = []
