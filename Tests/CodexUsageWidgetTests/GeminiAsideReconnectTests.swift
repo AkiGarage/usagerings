@@ -134,6 +134,22 @@ final class GeminiAsideReconnectTests: XCTestCase {
         XCTAssertEqual(bridge.reads, 5)
     }
 
+    func testAsideQuittingBeforeOrDuringTheWaitIsReportedAsNotRunning() async {
+        let m = monitor()
+        bridge.duringRead = { self.bridge.isRunning = false }
+        await m.tick()
+        XCTAssertEqual(aside.reopens, 0)
+        XCTAssertTrue(m.section.failureText?.contains("Aside が起動していません") == true, m.section.failureText ?? "")
+        bridge.duringRead = {}
+        bridge.isRunning = true
+        aside.duringSettle = { self.bridge.isRunning = false }
+        advance(301)
+        await m.tick()
+        XCTAssertEqual(aside.reopens, 1)
+        XCTAssertEqual(bridge.reads, 2, "no re-read once Aside is gone")
+        XCTAssertTrue(m.section.failureText?.contains("Aside が起動していません") == true, m.section.failureText ?? "")
+    }
+
     func testTurningOffDuringTheWaitPublishesNothingMore() async {
         bridge.results = [.failure(.profileDisconnected), .success(page)]
         aside.frontAfterSettle = GeminiAsideReader.bundleID

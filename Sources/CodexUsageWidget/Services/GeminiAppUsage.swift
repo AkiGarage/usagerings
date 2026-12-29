@@ -649,9 +649,10 @@ final class GeminiAppUsageMonitor {
             publish(cachedOrUnknown(haltText("一時停止（" + Self.signInText, at: now)))
         case .failure(.notConfigured):
             publish(cachedOrUnknown("未設定（Gemini を読む Aside プロファイルを設定してください。設定方法は README を参照）"))
+        case .failure(.failed) where !bridge.isRunning, .failure(.profileDisconnected) where !bridge.isRunning:
+            publish(cachedOrUnknown("Aside が起動していません"))
         case .failure(.failed):
-            publish(cachedOrUnknown(bridge.isRunning ? "不明（Aside の読み取りに一時失敗。次の更新で自動再試行します）"
-                                                      : "Aside が起動していません"))
+            publish(cachedOrUnknown("不明（Aside の読み取りに一時失敗。次の更新で自動再試行します）"))
         case .failure(.profileDisconnected):
             publish(cachedOrUnknown("不明（Aside が切断中です。次の更新で自動再試行します）"))
         case let .success(text):
