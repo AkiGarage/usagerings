@@ -89,7 +89,7 @@ USAGERINGS_SIGN_IDENTITY='Your signing identity' ./script/build_and_run.sh usage
 
 Claudeウィジェット用の出力を有効にすると、指定したローカルフォルダの `usagerings-widget.csv` にサービス・利用枠・アカウント連番ごとの残量率、リセット時刻、取得状態、観測時刻を保存し、アカウントや端末の識別情報は含めず、この機能でアプリが通信することもありません。
 
-Antigravity の共有枠は、Gemini を `antigravity_gemini`、Claude/GPT を `antigravity_claude_gpt` として出力します。アカウントごとに5時間枠（`session`）と週枠（`weekly`）を記録し、取得できなかった枠は `unavailable` と表示します。
+Antigravity の共有枠は、Gemini を `antigravity_gemini`、Claude/GPT を `antigravity_claude_gpt` として出力します。アカウントごとに5時間枠（`session`）と週枠（`weekly`）を記録し、取得できなかった枠は `unavailable` と表示します。週枠を使い切っている間（残り0でリセット前）は5時間枠が適用されないため、`session` 行は `not_applicable` となり、残量・リセット時刻・tone は空欄です。
 
 設定と表示用スナップショットは初期状態ではローカルに保存します。iPhone向けiCloud同期は初期状態でオフです。有効にすると、対応する使用率・リセット時刻とランダムな端末・アカウント識別子を本人のiCloudのprivate databaseに送ります。認証情報、アカウント名、ログ、残高は送りません。このビルドには同期に必要な署名・entitlement・container設定はまだ含まれていません。UsageRings独自のクラウドアカウント、アクセス解析、HTTP/LANサーバーはありません。
 

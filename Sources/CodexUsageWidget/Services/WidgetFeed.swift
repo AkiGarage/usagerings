@@ -7,8 +7,10 @@ struct WidgetFeedRow {
     var slot: Int
     var legacyGemini = false
     var retainedUntil: Date?
+    /// Weekly reset that ends a `not_applicable` row; nil when the source reports none.
+    var notApplicableUntil: Date? = nil
 
-    var expiry: Date? { retainedUntil ?? geminiExpiry }
+    var expiry: Date? { retainedUntil ?? geminiExpiry ?? notApplicableUntil }
 
     func afterFailure(_ reason: UsageFailureReason?, at now: Date) -> Self {
         guard reason?.isTransient == true, let observedAt, observedAt <= now,
@@ -232,7 +234,16 @@ final class WidgetFeed {
                 let limits = section.windows.filter {
                     ($0.accountIndex ?? 0) == account.index && ServiceRowModel.antigravityGroupName($0.title) == group
                 }
+                let usedUp = failed || account.feedFailed ? nil : ServiceRowModel.usedUpAntigravityWeek(limits, now: now)
                 for period in UsageLimit.AntigravityPeriod.allCases {
+                    if period == .session, let usedUp {
+                        let reading = CloudReading(provider: provider, accountID: id, window: "session",
+                                                   remainingPercent: nil, resetAt: nil, availability: "not_applicable")
+                        var row = WidgetFeedRow(reading: reading, observedAt: usedUp.week.observedAt ?? updatedAt, slot: index + 1)
+                        row.notApplicableUntil = usedUp.until == .distantFuture ? nil : usedUp.until
+                        result.append(row)
+                        continue
+                    }
                     var pool = section
                     pool.windows = limits.filter { $0.antigravityPeriod == period }
                     let limit = pool.lowestLeftWindow

@@ -4,6 +4,7 @@
 
 - Refresh the dashboard and widget CSV as each provider responds, and keep scheduled updates active while the Mac is awake.
 - Preserve the original observation time in the widget CSV during temporary failures, including Claude login check timeouts. Retained readings expire at reset or after five hours, whichever comes first.
+- Antigravity: while a pool's weekly limit is used up, show the 5-hour limit as not applicable in the panel and rings, and write `not_applicable` (instead of `unavailable` or a percentage) to the widget CSV.
 
 ## 0.0.1 — initial public release
 

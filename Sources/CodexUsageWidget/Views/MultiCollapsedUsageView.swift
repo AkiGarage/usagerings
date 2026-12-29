@@ -10,6 +10,8 @@ struct CollapsedUsageBar: Identifiable {
     /// Every window the provider reports for this account; the ring's own arc is `limit`.
     /// Source of the hover card rows.
     var windows: [UsageLimit] = []
+    /// Antigravity: the 5h windows were left out because the weekly limit is used up.
+    var fiveNotApplicable = false
     /// Only the Codex ring carries these parsed, optional sidecar details.
     var codexExtras: CodexExtrasParser.Extras? = nil
     var zaiResetTickets: ZaiResetTickets? = nil
@@ -183,13 +185,16 @@ struct CollapsedUsageBar: Identifiable {
             let names = ServiceRowModel.antigravityGroupNames
                 .filter { !hiddenAntigravityGroups.contains($0) }
             return names.map { name in
-                let groupWindows = groups[name] ?? []
+                let group = ServiceRowModel.antigravityWindows(groups[name] ?? [], now: snapshot.updatedAt)
+                let groupWindows = group.windows
                 let prefix = account.map { "antigravity-\($0)-" } ?? "antigravity-"
                 let suffix = account.map { " \(ProviderSection.accountSuffix($0))" } ?? ""
-                return Self(id: prefix + name, label: account.map(ProviderSection.accountSuffix) ?? "G",
+                var bar = Self(id: prefix + name, label: account.map(ProviderSection.accountSuffix) ?? "G",
                             title: name + suffix, providerColor: antigravityColor,
                             limit: lowest(groupWindows), windows: groupWindows, failureText: failureText,
                             provider: .antigravity, accountIndex: account, accountID: accountID)
+                bar.fiveNotApplicable = group.fiveNotApplicable
+                return bar
             }
         }
         let antigravity = snapshot.sections.first(where: { $0.provider == .antigravity })
@@ -475,7 +480,10 @@ struct MultiCollapsedUsageView: View {
     }
 
     static func accessibilitySummary(for bar: CollapsedUsageBar, rows: [ServiceRowModel]) -> String {
-        if bar.isBlocked { return "\(bar.ringName): \(bar.isStale ? "\(bar.failureText ?? "Stale"); " : "")\(CollapsedUsageBar.detailText(for: bar))" }
+        if bar.isBlocked {
+            let five = bar.fiveNotApplicable ? "; 5h: \(ServiceRowModel.fiveNotApplicableText)" : ""
+            return "\(bar.ringName): \(bar.isStale ? "\(bar.failureText ?? "Stale"); " : "")\(CollapsedUsageBar.detailText(for: bar))\(five)"
+        }
         let arcs = g1(for: bar, rows: rows)
         let windows = [arcs.outer, arcs.inner].compactMap { $0 }
         guard !windows.isEmpty else {
