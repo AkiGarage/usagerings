@@ -1,7 +1,7 @@
 import AppKit
 
 enum GeminiReadError: Error {
-    case authenticationRequired, failed, timedOut
+    case authenticationRequired, failed, timedOut, notConfigured
     case profileDisconnected
 }
 
@@ -113,9 +113,10 @@ struct GeminiAsideReader: GeminiUsageReading {
     }
 
     func read() async -> Result<String, GeminiReadError> {
-        guard isRunning, !Task.isCancelled, let id = defaults.string(forKey: "geminiAsideProfileID"), !id.isEmpty else {
-            return .failure(.failed)
-        }
+        guard !Task.isCancelled else { return .failure(.failed) }
+        // Checked before isRunning so an unset profile is never reported as a transient failure.
+        guard let id = defaults.string(forKey: "geminiAsideProfileID"), !id.isEmpty else { return .failure(.notConfigured) }
+        guard isRunning else { return .failure(.failed) }
         let arguments = ["repl", "--agent", "other", "--title", "UsageRings · Gemini 使用量（自動）"]
             + Self.profileArguments(id) + ["--file", "-", "--host", "local"]
         var runner = SubprocessRunner(executableURL: executableURL, timeout: 45, standardInput: Data(Self.script.utf8))

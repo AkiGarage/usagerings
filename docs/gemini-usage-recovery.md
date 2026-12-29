@@ -13,6 +13,7 @@
 
 - **Aside が起動していません** means the reader is waiting for the local Aside GUI. It skips the CLI while the browser is closed. A stale value is the previous observation.
 - **サインイン** or **本人確認** means Google redirected to authentication, showed a signed-out landing page or requested verification. Sign in manually in the selected Aside profile, then retry. UsageRings never automates sign-in. Authentication halts block widget export immediately and are retried after an hour.
+- **未設定** means `geminiAsideProfileID` is empty (step 3 above); nothing is read until it is set. This is not a transient failure and is not retried by itself beyond the normal cadence.
 - A closed or diverted tab, missing CLI, timeout, or CLI error is temporary. Check the profile and executable, then wait for the next cycle or retry. Leave other agents’ tabs and sessions alone.
 
 The reader uses one short-lived `aside repl` process per check. Its script opens its own background tab, polls for up to 20 seconds, and closes that tab in `finally`. The parent terminates and reaps a stalled CLI after a 45-second timeout. No existing tab is attached or enumerated. The normal interval is five minutes while the Mac is awake, including display sleep. Gemini.app activity or a quota change shortens it to one minute for ten minutes. System sleep cancels the current check.

@@ -133,7 +133,7 @@ final class GeminiAsideReaderTests: XCTestCase {
         let reader = GeminiAsideReader(defaults: defaults)
         XCTAssertEqual(defaults.string(forKey: "geminiAsideProfileID"), "")
         let outcome = await reader.read()
-        XCTAssertEqual(outcome, .failure(.failed))
+        XCTAssertEqual(outcome, .failure(.notConfigured), "independent of whether Aside runs on this machine")
     }
 
     @MainActor

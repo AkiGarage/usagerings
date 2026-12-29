@@ -89,7 +89,7 @@ This optional reader supports a Linux host with Bash, GNU command-line tools, Py
 
 The optional Claude widget feed writes remaining percentages, reset times, availability and observation times by provider, window and account slot to `usagerings-widget.csv` in a local folder you choose, without account or device identifiers or network access by UsageRings for this feature.
 
-Antigravity uses `antigravity_gemini` for the shared Gemini pool and `antigravity_claude_gpt` for the shared Claude/GPT pool. Each reports `session` (5 hours) and `weekly` per account. Missing quotas are marked `unavailable`.
+Antigravity uses `antigravity_gemini` for the shared Gemini pool and `antigravity_claude_gpt` for the shared Claude/GPT pool. Each reports `session` (5 hours) and `weekly` per account. Missing quotas are marked `unavailable`. While a pool's weekly limit is used up (0 remaining, not yet reset), its `session` row is `not_applicable` with blank percentage, reset and tone, because the 5-hour limit does not apply.
 
 UsageRings stores settings and display snapshots locally by default. The optional iPhone sync setting is off by default; when enabled, supported usage percentages, reset times and random device/account identifiers are sent to the user's private iCloud database. It does not send credentials, account names, logs or balances. CloudKit requires matching signing, entitlements and container configuration, which are not yet included in this build. It has no UsageRings-hosted account, analytics service, or HTTP/LAN server.
 

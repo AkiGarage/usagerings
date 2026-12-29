@@ -736,7 +736,7 @@ final class ClaudeCLIUsage: Sendable {
             var candidate = entry?.section
             let retaining = entry?.failureReason?.isTransient == true
             if retaining {
-                candidate?.windows.removeAll { ($0.resetAt ?? .distantPast) <= now }
+                candidate?.windows.removeAll { ($0.resetAt ?? .distantFuture) <= now }
             }
             guard let cached = candidate, !cached.windows.isEmpty,
                   age < maxCacheAge else {

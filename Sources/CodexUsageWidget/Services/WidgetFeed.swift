@@ -7,15 +7,21 @@ struct WidgetFeedRow {
     var slot: Int
     var legacyGemini = false
     var retainedUntil: Date?
+    /// Weekly reset that ends a `not_applicable` row; nil when the source reports none.
+    var notApplicableUntil: Date? = nil
 
-    var expiry: Date? { retainedUntil ?? geminiExpiry }
+    var expiry: Date? { retainedUntil ?? geminiExpiry ?? notApplicableUntil }
 
     func afterFailure(_ reason: UsageFailureReason?, at now: Date) -> Self {
+        let notApplicable = reading.availability == "not_applicable"
         guard reason?.isTransient == true, let observedAt, observedAt <= now,
-              let reset = reading.resetAt, reset > now, reading.remainingPercent != nil,
-              now.timeIntervalSince(observedAt) < UsageLimit.staleMaxAge else { return unavailable }
+              now.timeIntervalSince(observedAt) < UsageLimit.staleMaxAge,
+              reading.remainingPercent != nil || notApplicable else { return unavailable }
+        // A row without an end time (no reset reported) is bounded by the age limit alone.
+        let end = notApplicable ? notApplicableUntil : reading.resetAt
+        if let end, end <= now { return unavailable }
         var row = self
-        row.retainedUntil = min(observedAt.addingTimeInterval(UsageLimit.staleMaxAge), reset)
+        row.retainedUntil = min(observedAt.addingTimeInterval(UsageLimit.staleMaxAge), end ?? .distantFuture)
         return row
     }
 
@@ -208,7 +214,8 @@ final class WidgetFeed {
             if let section = snapshot.sections.first(where: { $0.provider == .antigravity }) {
                 poolRows = antigravityRows(section, updatedAt: snapshot.updatedAt, now: now)
             } else {
-                poolRows = poolRows.map(\.unavailable)
+                // The store fetches every enabled provider, so a target without a section is a hidden one.
+                poolRows = []
             }
         } else if !partial {
             poolRows = []
@@ -232,7 +239,16 @@ final class WidgetFeed {
                 let limits = section.windows.filter {
                     ($0.accountIndex ?? 0) == account.index && ServiceRowModel.antigravityGroupName($0.title) == group
                 }
+                let usedUp = failed || account.feedFailed ? nil : ServiceRowModel.usedUpAntigravityWeek(limits, now: now)
                 for period in UsageLimit.AntigravityPeriod.allCases {
+                    if period == .session, let usedUp {
+                        let reading = CloudReading(provider: provider, accountID: id, window: "session",
+                                                   remainingPercent: nil, resetAt: nil, availability: "not_applicable")
+                        var row = WidgetFeedRow(reading: reading, observedAt: usedUp.week.observedAt ?? updatedAt, slot: index + 1)
+                        row.notApplicableUntil = usedUp.until == .distantFuture ? nil : usedUp.until
+                        result.append(row)
+                        continue
+                    }
                     var pool = section
                     pool.windows = limits.filter { $0.antigravityPeriod == period }
                     let limit = pool.lowestLeftWindow

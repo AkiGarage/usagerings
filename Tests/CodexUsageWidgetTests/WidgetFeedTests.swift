@@ -56,7 +56,7 @@ final class WidgetFeedTests: XCTestCase {
         XCTAssertEqual(prefix, header + "codex,session,1,50,,available,2023-11-14T22:13:20Z,healthy\n")
         let csv = WidgetFeed.csv(feed.update(after, targets: WidgetFeed.providers, partial: false))
         XCTAssertEqual(csv, prefix + """
-        antigravity_claude_gpt,session,1,,,unavailable,,
+        antigravity_claude_gpt,session,1,,,not_applicable,2023-11-14T22:13:20Z,
         antigravity_claude_gpt,weekly,1,0,,available,2023-11-14T22:13:20Z,critical
         antigravity_gemini,session,1,96,2023-11-14T23:13:20Z,available,2023-11-14T22:13:20Z,healthy
         antigravity_gemini,weekly,1,15,,available,2023-11-14T22:13:20Z,critical
@@ -166,6 +166,114 @@ final class WidgetFeedTests: XCTestCase {
             try await Task.sleep(for: .milliseconds(25))
         }
         XCTFail("CSV still contains a percentage after its reset")
+    }
+
+    // Antigravity hides the 5-hour limit while a group's weekly limit is used up.
+    private func antigravitySection(_ windows: [String]) throws -> ProviderSection {
+        let json = #"[{"provider":"antigravity","usage":{"extraRateWindows":["# + windows.joined(separator: ",") + "]}}]"
+        return try MultiProviderParser.parse(Data(json.utf8), provider: .antigravity, now: date)
+    }
+
+    private func quota(_ title: String, _ minutes: Int, used: Double, known: Bool = true, reset: String? = nil) -> String {
+        let resets = reset.map { #","resetsAt":"\#($0)""# } ?? ""
+        return #"{"title":"\#(title)","usageKnown":\#(known),"window":{"windowMinutes":\#(minutes),"usedPercent":\#(used)\#(resets)}}"#
+    }
+
+    private func geminiPoolCSV(_ windows: [String]) throws -> [String] {
+        let batch = MultiUsageSnapshot(sections: [try antigravitySection(windows)], codexSnapshot: nil, updatedAt: date)
+        let rows = WidgetFeed().update(batch, targets: [.antigravity], partial: false, now: date)
+        return WidgetFeed.csv(rows).split(separator: "\n").map(String.init).filter { $0.hasPrefix("antigravity_gemini,") }
+    }
+
+    func testAntigravitySessionIsNotApplicableWhileTheWeeklyLimitIsUsedUp() async throws {
+        let notApplicable = "antigravity_gemini,session,1,,,not_applicable,2023-11-14T22:13:20Z,"
+        let cases: [(String, [String])] = [
+            ("unknown 5h", [quota("Gemini 5-hour", 300, used: 0, known: false), quota("Gemini weekly", 10080, used: 99.994)]),
+            ("missing 5h", [quota("Gemini weekly", 10080, used: 100)]),
+            ("reported 5h", [quota("Gemini 5-hour", 300, used: 4.83, reset: "2023-11-14T23:13:20Z"),
+                             quota("Gemini weekly", 10080, used: 99.994, reset: "2023-11-16T22:13:20Z")])
+        ]
+        for (name, windows) in cases {
+            let lines = try geminiPoolCSV(windows)
+            XCTAssertEqual(lines.first, notApplicable, name)
+            XCTAssertTrue(lines.last?.hasPrefix("antigravity_gemini,weekly,1,0,") == true, name)
+            XCTAssertTrue(lines.last?.hasSuffix(",available,2023-11-14T22:13:20Z,critical") == true, name)
+        }
+    }
+
+    func testAntigravityMissingSessionStaysUnavailableWithoutACurrentUsedUpWeek() async throws {
+        let unavailable = "antigravity_gemini,session,1,,,unavailable,,"
+        XCTAssertEqual(try geminiPoolCSV([quota("Gemini weekly", 10080, used: 50)]).first, unavailable)
+        XCTAssertEqual(try geminiPoolCSV([quota("Gemini weekly", 10080, used: 99)]).first, unavailable)
+        XCTAssertEqual(try geminiPoolCSV([quota("Gemini weekly", 10080, used: 100, reset: "2023-11-14T21:13:20Z")]).first, unavailable)
+        XCTAssertEqual(try geminiPoolCSV([quota("Gemini weekly", 10080, used: 100, known: false),
+                                          quota("Claude/GPT weekly", 10080, used: 100)]).first, unavailable)
+    }
+
+    func testAntigravityUsedUpGeminiWeekLeavesTheOtherGroupAlone() async throws {
+        let section = try antigravitySection([
+            quota("Gemini weekly", 10080, used: 100),
+            quota("Claude/GPT 5-hour", 300, used: 20), quota("Claude/GPT weekly", 10080, used: 26)
+        ])
+        let batch = MultiUsageSnapshot(sections: [section], codexSnapshot: nil, updatedAt: date)
+        let csv = WidgetFeed.csv(WidgetFeed().update(batch, targets: [.antigravity], partial: false, now: date))
+        XCTAssertTrue(csv.contains("antigravity_claude_gpt,session,1,80,,available,2023-11-14T22:13:20Z,healthy\n"), csv)
+        XCTAssertTrue(csv.contains("antigravity_claude_gpt,weekly,1,74,,available,2023-11-14T22:13:20Z,healthy\n"), csv)
+    }
+
+    func testAntigravityNotApplicableExpiresWithTheWeeklyReset() async throws {
+        let section = try antigravitySection([quota("Gemini weekly", 10080, used: 100, reset: "2023-11-14T23:13:20Z")])
+        let batch = MultiUsageSnapshot(sections: [section], codexSnapshot: nil, updatedAt: date)
+        let feed = WidgetFeed()
+        let before = feed.update(batch, targets: [.antigravity], partial: false, now: date)
+        XCTAssertTrue(WidgetFeed.csv(before).contains("antigravity_gemini,session,1,,,not_applicable,"))
+        let empty = MultiUsageSnapshot(sections: [], codexSnapshot: nil, updatedAt: date)
+        let after = feed.update(empty, targets: [.codex], partial: true, now: date.addingTimeInterval(3601))
+        XCTAssertTrue(WidgetFeed.csv(after).contains("antigravity_gemini,session,1,,,unavailable,"), WidgetFeed.csv(after))
+    }
+
+    func testAntigravityPanelAndRingShowTheFiveHourLimitAsNotApplicable() async throws {
+        let section = try antigravitySection([
+            quota("Gemini 5-hour", 300, used: 4.83), quota("Gemini weekly", 10080, used: 99.994),
+            quota("Claude/GPT 5-hour", 300, used: 20), quota("Claude/GPT weekly", 10080, used: 26)
+        ])
+        let snapshot = MultiUsageSnapshot(sections: [section], codexSnapshot: nil, updatedAt: date)
+        let rows = ServiceRowModel.rows(for: snapshot)
+        XCTAssertNil(rows.first { $0.name == "Gemini" }?.five)
+        XCTAssertNotNil(rows.first { $0.name == "Claude/GPT" }?.five)
+        XCTAssertEqual(rows.map(\.fiveNotApplicable), rows.map { $0.name == "Gemini" })
+        let bars = CollapsedUsageBar.bars(for: snapshot).filter { $0.provider == .antigravity }
+        for bar in bars {
+            let summary = MultiCollapsedUsageView.accessibilitySummary(for: bar, rows: rows)
+            let isGemini = bar.title.hasPrefix("Gemini")
+            XCTAssertEqual(summary.contains("適用外（週の上限に到達）"), isGemini, summary)
+            XCTAssertEqual(bar.windows.count, isGemini ? 1 : 2)
+            let card = RingDetailCardModel.make(bar: bar, now: date)
+            XCTAssertEqual(card?.fiveNotApplicableText != nil, isGemini)
+        }
+        XCTAssertEqual(bars.count, 2)
+    }
+
+    // Response shape captured from CodexBar CLI while the Gemini weekly limit was used up.
+    func testAntigravityCapturedUsedUpWeekResponse() async throws {
+        let json = """
+        [{"provider":"antigravity","source":"cli","usage":{"extraRateWindows":[
+          {"title":"Gemini 5-hour","usageKnown":false,"window":{"windowMinutes":300,"usedPercent":4.910904169082642,"resetDescription":"You have hit your weekly limit, the 5-hour limit does not currently apply. Your weekly limit will fully refresh in 1 day, 11 hours."}},
+          {"title":"Gemini weekly","window":{"windowMinutes":10080,"resetsAt":"2026-12-29T11:52:47Z","usedPercent":100,"resetDescription":"You have hit your weekly limit, it refreshes in 1 day, 11 hours."}},
+          {"title":"Claude/GPT 5-hour","window":{"windowMinutes":300,"usedPercent":0}},
+          {"title":"Claude/GPT weekly","window":{"windowMinutes":10080,"resetsAt":"2026-12-29T03:45:40Z","usedPercent":25.831252336502075,"resetDescription":"You have used some of your weekly limit, it will fully refresh in 1 day, 3 hours."}}]}}]
+        """
+        let observed = try XCTUnwrap(ISO8601DateFormatter().date(from: "2026-12-28T00:34:27Z"))
+        let section = try MultiProviderParser.parse(Data(json.utf8), provider: .antigravity, now: observed)
+        let batch = MultiUsageSnapshot(sections: [section], codexSnapshot: nil, updatedAt: observed)
+        let csv = WidgetFeed.csv(WidgetFeed().update(batch, targets: [.antigravity], partial: false, now: observed))
+        XCTAssertEqual(csv, header + """
+        antigravity_claude_gpt,session,1,100,,available,2026-12-28T00:34:27Z,healthy
+        antigravity_claude_gpt,weekly,1,74,2026-12-29T03:45:40Z,available,2026-12-28T00:34:27Z,healthy
+        antigravity_gemini,session,1,,,not_applicable,2026-12-28T00:34:27Z,
+        antigravity_gemini,weekly,1,0,2026-12-29T11:52:47Z,available,2026-12-28T00:34:27Z,critical
+
+        """)
     }
 
     func testExactCSV() async {
