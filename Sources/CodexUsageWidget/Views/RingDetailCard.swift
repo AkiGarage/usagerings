@@ -194,6 +194,7 @@ struct RingDetailCardModel: Equatable {
     var paces: [WeeklyPace] = []
     /// Values are from an earlier successful read (前回値).
     var isStale = false
+    var fiveNotApplicableText: String? = nil
 
     func orderedRows(_ kind: ServiceRowModel.Kind) -> [Row] { rows.filter { $0.kind == kind } }
     func isLockedOut(_ kind: ServiceRowModel.Kind, leftPercent: Double) -> Bool {
@@ -286,6 +287,7 @@ struct RingDetailCardModel: Equatable {
                                    failureText: bar.failureText,
                                    paces: WeeklyPace.details(bar.windows, now: now, label: windowLabel))
         model.isStale = bar.isStale
+        model.fiveNotApplicableText = bar.fiveNotApplicable ? "5時間枠: \(ServiceRowModel.fiveNotApplicableText)" : nil
         model.blockKind = blockText == nil ? nil : bar.block?.kind
         return model
     }
@@ -482,7 +484,7 @@ struct RingDetailCardView: View {
                             id: \.offset) { _, row in simpleRow(row) }
                 }
             }
-            let notes = [model.ticketFailureText, otherFailure].compactMap { $0 } + model.stats.map { "\($0.title): \($0.valueText)" }
+            let notes = [model.fiveNotApplicableText, model.ticketFailureText, otherFailure].compactMap { $0 } + model.stats.map { "\($0.title): \($0.valueText)" }
             if !notes.isEmpty || model.extras != nil {
                 VStack(alignment: .leading, spacing: 3) {
                     ForEach(Array(notes.enumerated()), id: \.offset) { _, note in
