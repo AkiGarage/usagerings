@@ -1,5 +1,6 @@
 import AppKit
 import Foundation
+import os
 
 /// Parses a snapshot of the signed-in Gemini usage page.
 enum GeminiAppUsageParser {
@@ -390,8 +391,18 @@ final class GeminiAppUsageMonitor {
     private(set) var lastGeminiActivityAt: Date?
     /// Last observed leftPercent per window title, used to detect active usage.
     private var lastObservedPercents: [String: Double] = [:]
-    init(bridge: GeminiUsageReading? = nil, defaults: UserDefaults = .standard) {
+    static let autoReconnectKey = "geminiAsideAutoReconnect"
+    private let reconnector: AsideReconnecting?
+    private var lastAutoReconnectUptime: TimeInterval?
+    /// Fixed words only: never output, URLs or account data.
+    var log: (String) -> Void = { word in
+        Logger(subsystem: "com.akigarage.usagerings", category: "gemini").notice("\(word, privacy: .public)")
+    }
+    init(bridge: GeminiUsageReading? = nil, defaults: UserDefaults = .standard, reconnector: AsideReconnecting? = nil) {
         self.bridge = bridge ?? GeminiAsideReader(defaults: defaults)
+        // An injected bridge never gets the real app opener.
+        self.reconnector = reconnector ?? (bridge == nil ? AsideWindowReopener() : nil)
+        defaults.register(defaults: [Self.autoReconnectKey: true])
         self.defaults = defaults
         let at = defaults.double(forKey: Self.lastReadKey)
         state.lastRead = at > 0 ? Date(timeIntervalSince1970: at) : nil
@@ -617,11 +628,14 @@ final class GeminiAppUsageMonitor {
         let readAt = clock() // stamped at the start too, so a read cancelled mid-way still counts
         state.lastRead = readAt
         defaults.set(readAt.timeIntervalSince1970, forKey: Self.lastReadKey)
-        let task = Task { await bridge.read() }
-        readTask = task
-        let result = await task.value
-        readTask = nil
-        guard current() else { return }
+        var result = await readPage()
+        guard current(), !sleeping else { return }
+        if case .failure(.profileDisconnected) = result,
+           await requestReconnect(manual: manual, while: { current() && !self.sleeping }) {
+            result = await readPage()
+            if case .success = result { log("asideReconnected") }
+        }
+        guard current(), !sleeping else { return }
         // A read can last 45s: spacing, halt time and reset checks count from its end. Not stamped
         // when cancelled (sleep), so a read on wake is still allowed at once.
         now = clock()
@@ -635,9 +649,12 @@ final class GeminiAppUsageMonitor {
             publish(cachedOrUnknown(haltText("一時停止（" + Self.signInText, at: now)))
         case .failure(.notConfigured):
             publish(cachedOrUnknown("未設定（Gemini を読む Aside プロファイルを設定してください。設定方法は README を参照）"))
+        case .failure(.failed) where !bridge.isRunning, .failure(.profileDisconnected) where !bridge.isRunning:
+            publish(cachedOrUnknown("Aside が起動していません"))
         case .failure(.failed):
-            publish(cachedOrUnknown(bridge.isRunning ? "不明（Aside の読み取りに一時失敗。次の更新で自動再試行します）"
-                                                      : "Aside が起動していません"))
+            publish(cachedOrUnknown("不明（Aside の読み取りに一時失敗。次の更新で自動再試行します）"))
+        case .failure(.profileDisconnected):
+            publish(cachedOrUnknown("不明（Aside が切断中です。次の更新で自動再試行します）"))
         case let .success(text):
             switch GeminiAppUsageParser.parse(text) {
             case .blocked:
@@ -659,6 +676,7 @@ final class GeminiAppUsageMonitor {
                         return
                     }
                     setHalted(false, at: now)
+                    lastAutoReconnectUptime = nil
                     let (resolved, passedResets) = Self.resolvingResetsWithPassed(fresh, pageLoaded: loaded ?? now, now: now)
                     let account = GeminiAppUsageParser.accountID(in: text, defaults: defaults)
                     let parsedTitles = Set(fresh.windows.map(\.title))
@@ -696,6 +714,33 @@ final class GeminiAppUsageMonitor {
                 }
             }
         }
+    }
+
+    private func readPage() async -> Result<String, GeminiReadError> {
+        let bridge = bridge
+        let task = Task { await bridge.read() }
+        readTask = task
+        let result = await task.value
+        readTask = nil
+        return result
+    }
+
+    /// True when Aside was asked for a window and is still wanted for one more read.
+    private func requestReconnect(manual: Bool, while allowed: () -> Bool) async -> Bool {
+        guard let reconnector, defaults.bool(forKey: Self.autoReconnectKey), bridge.isRunning else { return false }
+        let up = uptime()
+        guard AsideReconnectPolicy.mayRequest(manual: manual, idleSeconds: reconnector.idleSeconds,
+                                              lastAutomatic: lastAutoReconnectUptime, uptime: up) else { return false }
+        if !manual { lastAutoReconnectUptime = up }
+        let before = reconnector.frontmostBundleID()
+        log("asideReconnectRequested")
+        reconnector.reopenAsideWindow()
+        await reconnector.settle()
+        guard allowed() else { return false }
+        if let app = AsideReconnectPolicy.appToRestore(before: before, now: reconnector.frontmostBundleID()) {
+            reconnector.activate(bundleID: app)
+        }
+        return bridge.isRunning
     }
 
     private func recordActivityIfChanged(_ section: ProviderSection, at now: Date) {

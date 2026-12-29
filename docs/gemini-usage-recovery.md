@@ -18,6 +18,17 @@
 
 The reader uses one short-lived `aside repl` process per check. Its script opens its own background tab, polls for up to 20 seconds, and closes that tab in `finally`. The parent terminates and reaps a stalled CLI after a 45-second timeout. No existing tab is attached or enumerated. The normal interval is five minutes while the Mac is awake, including display sleep. Gemini.app activity or a quota change shortens it to one minute for ten minutes. System sleep cancels the current check.
 
+## Aside is disconnected
+
+Closing every Aside window leaves the app running but disconnects all of its profiles from the daemon (**Aside が切断中**). UsageRings then asks the running app to re-open, without activating it, waits three seconds and reads once more. Aside can still come to the front; UsageRings then returns to the previous app, and does nothing if you have already moved elsewhere.
+
+- Automatic attempts need two minutes without keyboard or mouse input and happen at most once an hour; a successful read restores the allowance. **Gemini の読み取りを再試行** or a manual refresh tries once regardless.
+- Nothing is opened while Aside is not running, for sign-in or timeout failures, or after sleep, turning reading off or quitting. Never start the Aside executable or a second instance: that stops the shared daemon.
+- Turn it off with `defaults write com.akigarage.usagerings geminiAsideAutoReconnect -bool false`.
+- The unified log records only `asideReconnectRequested` and `asideReconnected` (category `gemini`).
+
+To recover by hand, run `open -g -b at.studio.AsideBrowser`.
+
 ## Verify freshness
 
 `defaults read com.akigarage.usagerings geminiAppLastReadAt` shows an attempt time. Check each row’s `observed_at` and `reset_at` in the widget CSV separately. Cache v2 keeps independent timestamps through restarts. A partial read retains an omitted window only for the same explicitly identified account, until reset. Legacy observations expire within ten minutes. Temporary failures keep eligible values. Disabling reading or an authentication halt blocks export until a fresh successful read.
